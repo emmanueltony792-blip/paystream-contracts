@@ -19,3 +19,22 @@ deploy/mainnet.env
 # Local env
 .env
 .env.local
+
+# Test snapshots
+**/__snapshots__/
+*.snap
+
+# Node / Next.js
+examples/dashboard/node_modules/
+examples/dashboard/.next/
+examples/dashboard/out/
+examples/dashboard/.turbo/
+
+# Coverage / mutation outputs
+coverage/
+mutants.out/
+mutants.out.old/
+
+# Playwright
+examples/dashboard/test-results/
+examples/dashboard/playwright-report/

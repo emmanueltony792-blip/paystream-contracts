@@ -8,15 +8,10 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
+    // data-theme is set client-side by the useTheme hook in Dashboard.tsx
+    // to avoid a flash of the wrong theme on first paint.
     <html lang="en">
-      <body>
-        <a href="#main-content" className="skip-to-content">
-          Skip to content
-        </a>
-        <div id="main-content" tabIndex={-1}>
-          {children}
-        </div>
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

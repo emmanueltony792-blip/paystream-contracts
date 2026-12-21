@@ -65,7 +65,7 @@ export function assertContractIdConfigured(): string {
 // Derived via the validator so an invalid value fails fast. The env var is
 // inlined at build time by Next.js; during static prerender it may be unset,
 // in which case we fall back to "" and defer the error to `assertContractIdConfigured`.
-export const STREAM_CONTRACT_ID = process.env.NEXT_PUBLIC_STREAM_CONTRACT_ID
+export const VALIDATED_CONTRACT_ID = process.env.NEXT_PUBLIC_STREAM_CONTRACT_ID
   ? validateContractId(process.env.NEXT_PUBLIC_STREAM_CONTRACT_ID)
   : "";
 
@@ -78,7 +78,12 @@ const stream = () => (_stream ??= new Contract(assertContractIdConfigured()));
 // Argument helpers (mirrors docs/client-guide.md)
 const addr = (a: string) => new Address(a).toScVal();
 const u64 = (n: bigint) => nativeToScVal(n, { type: "u64" });
+const i128 = (n: bigint) => nativeToScVal(n, { type: "i128" });
 const scVec = (values: xdr.ScVal[]) => xdr.ScVal.scvVec(values);
+const scOption = (val: xdr.ScVal | null) =>
+  val === null
+    ? xdr.ScVal.scvVoid()
+    : xdr.ScVal.scvVec([val]);
 
 /** Lifecycle state of a stream, as decoded from the contract's StreamStatus enum. */
 export type StreamStatus = "Active" | "Paused" | "Cancelled" | "Exhausted";
@@ -343,6 +348,124 @@ export async function getMinDeposit(source: string): Promise<bigint> {
 /** Read whether the contract is paused; new streams should be blocked when true. */
 export async function getPaused(source: string): Promise<boolean> {
   return (await read(source, "get_paused")) as boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Employer lifecycle actions (#628)
+// ---------------------------------------------------------------------------
+
+/**
+ * Top up a stream's deposit.
+ * The employer must have already approved the contract to spend `amount` of
+ * the stream's token, or the caller must call `approveToken` first.
+ */
+export const topUpStream = (employer: string, streamId: bigint, amount: bigint) =>
+  invoke("top_up", addr(employer), u64(streamId), i128(amount));
+
+/** Pause an active stream (employer signs). */
+export const pauseStream = (employer: string, streamId: bigint) =>
+  invoke("pause_stream", addr(employer), u64(streamId));
+
+/** Resume a paused stream (employer signs). */
+export const resumeStream = (employer: string, streamId: bigint) =>
+  invoke("resume_stream", addr(employer), u64(streamId));
+
+/**
+ * Cancel a stream. Any claimable amount goes to the employee; the remainder
+ * is refunded to the employer. `reason` is an optional advisory Symbol string.
+ */
+export const cancelStream = (employer: string, streamId: bigint, reason?: string) =>
+  invoke(
+    "cancel_stream",
+    addr(employer),
+    u64(streamId),
+    reason ? nativeToScVal(reason, { type: "symbol" }) : xdr.ScVal.scvVoid(),
+  );
+
+/** Update the per-second payroll rate on an active stream (employer signs). */
+export const updateRate = (employer: string, streamId: bigint, newRate: bigint) =>
+  invoke("update_rate", addr(employer), u64(streamId), i128(newRate));
+
+/**
+ * Read the current token allowance the employer has granted to the stream
+ * contract address. Returns 0n when no approval exists.
+ *
+ * We call the SEP-41 `allowance` entry point directly on the token contract
+ * rather than going through the stream contract.
+ */
+export async function getTokenAllowance(
+  source: string,
+  tokenAddress: string,
+  owner: string,
+): Promise<bigint> {
+  const contractAddress = VALIDATED_CONTRACT_ID || assertContractIdConfigured();
+  const tokenContract = new Contract(tokenAddress);
+  const account = await server.getAccount(source);
+  const tx = new TransactionBuilder(account, {
+    fee: "100",
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      tokenContract.call(
+        "allowance",
+        addr(owner),
+        addr(contractAddress),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) return 0n;
+  return BigInt((scValToNative(sim.result!.retval) as bigint | number | null) ?? 0n);
+}
+
+/**
+ * Approve the stream contract to spend `amount` of `tokenAddress` on behalf
+ * of the connected wallet. The expiration ledger is set 100 ledgers ahead.
+ * This is a two-step helper: call it, then call `topUpStream`.
+ */
+export async function approveToken(
+  tokenAddress: string,
+  amount: bigint,
+): Promise<void> {
+  const { address } = await getAddress();
+  const contractAddress = VALIDATED_CONTRACT_ID || assertContractIdConfigured();
+  const account = await server.getAccount(address);
+  const ledger = await server.getLatestLedger();
+  const expirationLedger = ledger.sequence + 100;
+  const tokenContract = new Contract(tokenAddress);
+  const tx = new TransactionBuilder(account, {
+    fee: "100",
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      tokenContract.call(
+        "approve",
+        addr(address),
+        addr(contractAddress),
+        i128(amount),
+        nativeToScVal(expirationLedger, { type: "u32" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+  const prepared = await server.prepareTransaction(tx);
+  const { signedTxXdr } = await signTransaction(prepared.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+  });
+  const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
+  const sent = await server.sendTransaction(signed);
+  if (sent.status === "ERROR") {
+    throw new Error(`Approval failed: ${JSON.stringify(sent.errorResult)}`);
+  }
+  let res = await server.getTransaction(sent.hash);
+  while (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+    await new Promise((r) => setTimeout(r, 1000));
+    res = await server.getTransaction(sent.hash);
+  }
+  if (res.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+    throw new Error(`Approval transaction failed: ${sent.hash}`);
+  }
 }
 
 // --- Wallet + formatting helpers ---
