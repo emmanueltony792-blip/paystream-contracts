@@ -28,6 +28,9 @@ listed here (and in the next tagged release section) when the release PR is merg
 ### Changed
 - `update_stop_time` and `update_stop_time_batch` now enforce `MAX_STOP_TIME_OFFSET` (10 years from now) and fail with `ERR_STOP_TIME_TOO_FAR` (E030); boundary tests added (SC-111, closes #479).
 
+### Documentation
+- DOC-52 (#551): added the v0.2 → v0.3 migration guide (`docs/migration/v0.2-to-v0.3.md`) covering the vesting and split-stream storage and ABI changes, the pre-upgrade snapshot step, and linked it from `docs/upgrade-guide.md`.
+
 ## [0.2.0] - Unreleased
 
 ### Added

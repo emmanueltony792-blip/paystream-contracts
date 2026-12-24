@@ -2,7 +2,7 @@
 
 > **Prefer the typed SDK.** Most integrators should use the generated `@paystream/sdk` package instead of hand-rolling ScVal arguments. It is generated from `contracts/stream/interface.json`, exposes every stream and token entrypoint with typed arguments and return values, and includes paginated read helpers. See [sdk/README.md](../sdk/README.md) for installation, usage, and a runnable example. The low-level recipe below is kept for advanced use cases (custom transaction assembly, wallet integrations, or debugging).
 
-How to call the PayStream stream contract from a frontend or Node.js script with [`@stellar/stellar-sdk`](https://github.com/stellar/js-stellar-sdk). Full parameter and error documentation lives in [api-reference.md](api-reference.md).
+How to call the PayStream stream contract from a frontend or Node.js script with [`@stellar/stellar-sdk`](https://github.com/stellar/js-stellar-sdk). Full parameter and error documentation lives in [api-reference.md](api-reference.md); common integrator questions (fees, rate limits, batch atomicity, receipt transfers, upgrades) are answered in the [FAQ](faq.md).
 
 ## Using the typed SDK (recommended)
 

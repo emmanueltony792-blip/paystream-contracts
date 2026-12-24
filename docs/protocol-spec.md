@@ -50,7 +50,11 @@ Stream record `S`:
 
 ### 2.2 Split beneficiaries
 
-A stream may carry `splits`, a list of `(beneficiary, bps)` pairs where each `bps` is in basis points (1 bps = 0.01%). Splits are allowed on payroll streams and on linear vest streams. The list is valid when it is non-empty, every `bps > 0`, every beneficiary is distinct, and `Σ bps ≤ 10000`. The remainder `10000 − Σ bps` (if any) accrues to `S.employee`. When `splits` is empty, the whole claimable amount goes to `S.employee`.
+A stream may carry `splits`, a list of `(beneficiary, bps)` pairs where each `bps` is in [basis points](glossary.md#paystream-terms) (1 bps = 0.01%) and each beneficiary is a [split beneficiary](glossary.md#paystream-terms). Splits are allowed on payroll streams and on linear vest streams. The list is valid when it is non-empty, every `bps > 0`, every beneficiary is distinct, and `Σ bps ≤ 10000`. The remainder `10000 − Σ bps` (if any) accrues to `S.employee`. When `splits` is empty, the whole claimable amount goes to `S.employee`.
+
+### 2.3 Protocol fees
+
+A protocol fee may be charged on stream creation, in basis points of the deposit, capped at 100 bps (1%). The fee is deducted upfront from the employer's deposit and transferred to the configured treasury; the stream's `deposit` is the net amount. On cancellation the employer is refunded the unstreamed portion of the deposit plus a proportional share of the fee paid. See [ADR-007](adr/ADR-007-protocol-fees.md) for the full semantics and rationale.
 
 ## 3. Accrual formula
 
@@ -74,7 +78,7 @@ and the employee receives `claimable(S, t) − Σ share(b, S, t)`. Rounding dust
 
 ### 3.1 Milestone vesting
 
-A stream with `type = Milestone` accrues in discrete steps instead of linearly. `S.milestones` is a non-empty list of `(timestamp, fraction)` pairs, strictly increasing in `timestamp`, with every `fraction > 0` and `Σ fraction ≤ 10000` (basis points, as in §2.2). The remainder `10000 − Σ fraction` never vests.
+A stream with `type = Milestone` accrues in discrete steps instead of [linearly](glossary.md#paystream-terms). `S.milestones` is a non-empty list of `(timestamp, fraction)` pairs, strictly increasing in `timestamp`, with every `fraction > 0` and `Σ fraction ≤ 10000` (basis points, as in §2.2). The remainder `10000 − Σ fraction` never vests.
 
 Let `vested(S, t) = Σ { fraction | (ts, fraction) ∈ S.milestones ∧ ts ≤ t }`. Then:
 
@@ -83,7 +87,7 @@ earned(S, t)    = floor(D · vested(S, t) / 10000)               if status ∈ {
 claimable(S, t) = min(earned(S, t), D − W)                      if status ∈ {Active, Paused}
 ```
 
-A milestone is vested exactly at its timestamp: for `t = ts` the pair is included, for `t < ts` it is not. `S.rate` is unused for milestone streams (it may be 0) and `S.banked` is always 0. A cliff is expressed by omitting milestones before the cliff time; the first milestone then releases its fraction all at once. Splits (§2.2) apply to milestone claimable amounts exactly as for linear streams.
+A milestone is vested exactly at its timestamp: for `t = ts` the pair is included, for `t < ts` it is not. `S.rate` is unused for milestone streams (it may be 0) and `S.banked` is always 0. A [cliff](glossary.md#paystream-terms) is expressed by omitting milestones before the cliff time; the first milestone then releases its fraction all at once. Splits (§2.2) apply to milestone claimable amounts exactly as for linear streams.
 
 ### 3.2 Dynamic rate schedule
 

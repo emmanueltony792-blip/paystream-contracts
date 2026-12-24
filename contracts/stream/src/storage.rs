@@ -312,6 +312,21 @@ pub fn compute_fee_refund(fee_paid: i128, remaining: i128, total: i128) -> i128 
     }
 }
 
+/// Persists whether this employer has opted out of the public stream explorer (PROD-56).
+pub fn set_explorer_private(env: &Env, employer: &Address, private: bool) {
+    env.storage()
+        .persistent()
+        .set(&crate::DataKey::ExplorerPrivate(employer.clone()), &private);
+}
+
+/// Returns true when this employer has opted out of the public stream explorer (PROD-56).
+pub fn get_explorer_private(env: &Env, employer: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&crate::DataKey::ExplorerPrivate(employer.clone()))
+        .unwrap_or(false)
+}
+
 /// Returns true when at least `DRAIN_TIMELOCK_SECONDS` have elapsed since the proposal.
 pub fn drain_timelock_elapsed(env: &Env, proposal: &EmergencyDrainProposal) -> bool {
     let now = env.ledger().timestamp();

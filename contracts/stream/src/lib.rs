@@ -1864,6 +1864,10 @@ impl StreamContract {
             pause_reason,
         );
         events::stream_status_changed(&env, stream_id, &StreamStatus::Paused);
+        // PROD-59: emit reason so employee dashboard and notification service can surface it.
+        if let Some(reason) = &pause_reason {
+            events::stream_paused_with_reason(&env, stream_id, reason);
+        }
     }
 
     /// Employer pauses multiple Active streams atomically.
@@ -4192,6 +4196,163 @@ impl StreamContract {
         }
 
         score.min(100)
+    }
+
+    // -------------------------------------------------------------------------
+    // PROD-56: Public stream explorer privacy controls
+    // -------------------------------------------------------------------------
+
+    /// Set whether this employer's streams are hidden from the public explorer.
+    ///
+    /// When `private` is `true` the employer's streams are excluded from public
+    /// stream listings; aggregate protocol stats always include all streams for
+    /// accuracy. Defaults to `false` (publicly visible).
+    ///
+    /// # Parameters
+    /// - `employer` — employer address (requires auth)
+    /// - `private` — `true` to opt out of the public explorer
+    pub fn set_explorer_private(env: Env, employer: Address, private: bool) {
+        employer.require_auth();
+        storage::set_explorer_private(&env, &employer, private);
+        events::explorer_privacy_changed(&env, &employer, private);
+    }
+
+    /// Return whether this employer has opted out of the public stream explorer.
+    pub fn get_explorer_private(env: Env, employer: Address) -> bool {
+        storage::get_explorer_private(&env, &employer)
+    }
+
+    // -------------------------------------------------------------------------
+    // PROD-58: Salary negotiation / rate update requests
+    // -------------------------------------------------------------------------
+
+    /// Employee submits a rate-update request to their employer (PROD-58).
+    ///
+    /// Stores the request on-chain so the employer can accept or reject it.
+    /// Does not change the stream's rate — only the employer can do that via
+    /// `accept_rate_request`. Emits `rate_request_submitted`.
+    ///
+    /// # Parameters
+    /// - `employee` — must be the stream's employee (requires auth)
+    /// - `stream_id` — the stream to request a rate change on
+    /// - `requested_rate` — desired new rate per second (must be > 0)
+    /// - `message` — optional justification message
+    ///
+    /// # Errors
+    /// - Panics if employee auth fails
+    /// - ERR_STREAM_NOT_FOUND if stream does not exist
+    /// - ERR_NOT_EMPLOYEE if caller is not the stream's employee
+    /// - ERR_STREAM_NOT_ACTIVE if stream is not active
+    /// - ERR_ZERO_RATE if requested_rate <= 0
+    pub fn request_rate_update(
+        env: Env,
+        employee: Address,
+        stream_id: u64,
+        requested_rate: i128,
+        message: Option<soroban_sdk::String>,
+    ) -> Result<(), Error> {
+        employee.require_auth();
+        let stream = load_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
+        if stream.employee != employee {
+            return Err(Error::NotEmployee);
+        }
+        if stream.status != StreamStatus::Active {
+            return Err(Error::StreamNotActive);
+        }
+        assert!(requested_rate > 0, "{}", ERR_ZERO_RATE);
+        let now = env.ledger().timestamp();
+        let request = crate::types::RateRequest {
+            stream_id,
+            requested_rate,
+            requested_at: now,
+            message,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingRateRequest(stream_id), &request);
+        events::rate_request_submitted(&env, stream_id, requested_rate);
+        Ok(())
+    }
+
+    /// Employer accepts an employee's pending rate-update request (PROD-58).
+    ///
+    /// Calls `update_rate` with the requested rate and clears the pending request.
+    /// Emits `rate_request_accepted`.
+    ///
+    /// # Parameters
+    /// - `employer` — must be the stream's employer (requires auth)
+    /// - `stream_id` — stream with a pending request
+    ///
+    /// # Errors
+    /// - Panics if employer auth fails
+    /// - ERR_STREAM_NOT_FOUND if stream does not exist
+    /// - ERR_NOT_EMPLOYER if caller is not the stream's employer
+    /// - Panics with "no pending rate request" if no request exists
+    pub fn accept_rate_request(
+        env: Env,
+        employer: Address,
+        stream_id: u64,
+    ) -> Result<(), Error> {
+        employer.require_auth();
+        let mut stream = load_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
+        if stream.employer != employer {
+            return Err(Error::NotEmployer);
+        }
+        let request: crate::types::RateRequest = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingRateRequest(stream_id))
+            .expect("no pending rate request");
+        let old_rate = stream.rate_per_second;
+        let new_rate = request.requested_rate;
+        validate_rate(new_rate)?;
+        let now = env.ledger().timestamp();
+        let accrued = stream_claimable_amount(&env, &stream, now);
+        stream.pending_accrual = stream
+            .pending_accrual
+            .checked_add(accrued)
+            .expect(ERR_OVERFLOW);
+        stream.last_withdraw_time = now;
+        stream.rate_per_second = new_rate;
+        save_stream(&env, &stream);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingRateRequest(stream_id));
+        events::rate_request_accepted(&env, stream_id, old_rate, new_rate);
+        events::rate_updated(&env, stream_id, old_rate, new_rate);
+        Ok(())
+    }
+
+    /// Employer rejects an employee's pending rate-update request (PROD-58).
+    ///
+    /// Clears the pending request without changing the stream rate.
+    /// Emits `rate_request_rejected`.
+    ///
+    /// # Parameters
+    /// - `employer` — must be the stream's employer (requires auth)
+    /// - `stream_id` — stream with a pending request
+    pub fn reject_rate_request(
+        env: Env,
+        employer: Address,
+        stream_id: u64,
+    ) -> Result<(), Error> {
+        employer.require_auth();
+        let stream = load_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
+        if stream.employer != employer {
+            return Err(Error::NotEmployer);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingRateRequest(stream_id));
+        events::rate_request_rejected(&env, stream_id);
+        Ok(())
+    }
+
+    /// Return the pending rate-update request for a stream, if any (PROD-58).
+    pub fn get_rate_request(env: Env, stream_id: u64) -> Option<crate::types::RateRequest> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingRateRequest(stream_id))
     }
 
     // -----------------------------------------------------------------------

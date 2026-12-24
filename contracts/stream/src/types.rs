@@ -539,6 +539,14 @@ pub enum DataKey {
     MilestoneSchedule(u64),
     /// Forward rate schedule for a stream (#447).
     RateSchedule(u64),
+    /// Per-employer opt-out from the public stream explorer (PROD-56).
+    ExplorerPrivate(Address),
+    /// Registered second approver for an employer's stream proposals (PROD-57).
+    StreamApprover(Address),
+    /// Pending stream proposal keyed by proposal nonce (PROD-57).
+    PendingStreamProposal(u64),
+    /// Pending rate-update request from an employee (PROD-58): stream_id → RateRequest.
+    PendingRateRequest(u64),
 }
 
 /// Contract error codes – panic messages reference these names so callers can
@@ -772,6 +780,42 @@ pub struct ProtocolFeeConfig {
 /// is capped at `MAX_METADATA_ENTRIES` entries with each key/value limited to
 /// `MAX_METADATA_KEY_LEN` / `MAX_METADATA_VALUE_LEN` bytes. See #467.
 pub type StreamMetadata = Map<Symbol, Symbol>;
+
+/// A pending stream creation proposal awaiting a second approver (PROD-57).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingStreamProposal {
+    /// The employer who created this proposal.
+    pub employer: Address,
+    /// Employee who will receive the stream.
+    pub employee: Address,
+    /// SEP-41 token address.
+    pub token: Address,
+    /// Gross deposit amount.
+    pub deposit: i128,
+    /// Payroll rate per second.
+    pub rate_per_second: i128,
+    /// Hard stop timestamp (0 = indefinite).
+    pub stop_time: u64,
+    /// Ledger timestamp when this proposal was created.
+    pub proposed_at: u64,
+    /// Proposal nonce (ties propose to approve transactions).
+    pub nonce: u64,
+}
+
+/// An employee's request to change the stream's rate (PROD-58).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateRequest {
+    /// Stream ID this request applies to.
+    pub stream_id: u64,
+    /// The new rate per second being requested.
+    pub requested_rate: i128,
+    /// Ledger timestamp when this request was submitted.
+    pub requested_at: u64,
+    /// Optional message from the employee (e.g. justification).
+    pub message: Option<soroban_sdk::String>,
+}
 
 // ---------------------------------------------------------------------------
 // PROD-60: Cancel preview (issue #620)

@@ -1,0 +1,39 @@
+name: Stale
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          days-before-issue-stale: 45
+          days-before-issue-close: 14
+          days-before-pr-stale: 30
+          days-before-pr-close: 10
+          stale-issue-label: stale
+          stale-pr-label: stale
+          exempt-issue-labels: pinned,security,bounty-pinned,Stellar Wave
+          exempt-pr-labels: pinned,security,bounty-pinned
+          exempt-all-milestones: true
+          remove-stale-when-updated: true
+          stale-issue-message: >
+            This issue has been marked stale due to inactivity. Please comment with an update
+            (or add an exempt label such as `pinned`, `security`, or `bounty-pinned`) to keep it open.
+            If there is no further activity, it will be closed automatically.
+          close-issue-message: >
+            Closing this issue due to inactivity. If this is still needed, please comment and a
+            maintainer can reopen it.
+          stale-pr-message: >
+            This pull request has been marked stale due to inactivity. Please rebase/update it
+            or comment with current status to keep it open.
+          close-pr-message: >
+            Closing this pull request due to inactivity. Please reopen or submit a fresh PR when ready.

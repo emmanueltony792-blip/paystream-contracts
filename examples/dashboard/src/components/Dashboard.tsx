@@ -1,9 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
 "use client";
 
-// Dashboard — employer/employee PayStream UI
-// Implements: #628 lifecycle controls, #629 skeletons/optimistic UI,
-//             #630 dark mode toggle, #631 virtualised stream list.
+/**
+ * Dashboard — employer/employee stream viewer.
+ *
+ * Implements:
+ *   #632 – transaction result toasts + 60 s polling timeout
+ *   #633 – live per-second claimable countdown
+ *   #634 – stream detail drawer
+ *   #635 – CSV export of employer streams
+ */
 
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import {
   useCallback,
@@ -25,20 +33,49 @@ import {
   resumeStream,
   NETWORK,
   NETWORK_PASSPHRASE,
-  STREAM_CONTRACT_ID,
+  PollTimeoutError,
   shortAddr,
-  topUpStream,
-  updateRate,
+  STREAM_CONTRACT_ID,
+  TxFailedError,
   withdraw,
   withdrawAll,
   type StreamRow,
   type StreamStatus,
 } from "@/lib/stellar";
+import { NETWORK } from "@/lib/network";
+import { useToast } from "@/hooks/useToast";
+import { useClaimableTicker } from "@/hooks/useClaimableTicker";
+import { ToastList } from "./ToastList";
+import { StreamDrawer } from "./StreamDrawer";
+import { csvFilename, exportStreams, streamsToCsv, downloadBlob } from "@/lib/exportCsv";
 import { formatAmount as formatAmountLocalized, formatRate } from "@/lib/format";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+type Tab = "employer" | "employee";
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const STORAGE_KEY = "paystream.session";
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+// ---------------------------------------------------------------------------
+// useFocusTrap — exported so StreamDrawer can import it without a cycle
+// ---------------------------------------------------------------------------
+export function useFocusTrap(
+  containerRef: React.RefObject<HTMLElement | null>,
+  active: boolean,
+) {
+  useEffect(() => {
+    if (!active) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const previouslyFocused = document.activeElement as HTMLElement | null;
 
 type Tab = "employer" | "employee";
 
@@ -49,6 +86,9 @@ type Tab = "employer" | "employee";
 const STORAGE_KEY = "paystream.session";
 const THEME_KEY = "paystream.theme";
 
+// ---------------------------------------------------------------------------
+// Session persistence helpers
+// ---------------------------------------------------------------------------
 type PersistedSession = { address: string; tab: Tab };
 
 function readSession(): PersistedSession | null {
@@ -67,22 +107,20 @@ function clearSession() {
   try { window.localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
 }
 
-// ---------------------------------------------------------------------------
-// #630 — dark mode
-// ---------------------------------------------------------------------------
-
-type Theme = "light" | "dark";
-
-function readTheme(): Theme | null {
-  try { return (window.localStorage.getItem(THEME_KEY) as Theme) || null; } catch { return null; }
-}
-function writeTheme(t: Theme) {
-  try { window.localStorage.setItem(THEME_KEY, t); } catch { /* ignore */ }
+function writePersistedSession(session: PersistedSession) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    /* ignore */
+  }
 }
 
-/** Apply `theme` to the <html> element as a data-theme attribute. */
-function applyTheme(theme: Theme) {
-  document.documentElement.setAttribute("data-theme", theme);
+function clearPersistedSession() {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
@@ -117,12 +155,121 @@ function estimateFeeFromResources(resources?: {
   return scaled > BASE_FEE ? scaled : BASE_FEE;
 }
 
-function useTheme(): [Theme, () => void] {
-  const [theme, setTheme] = useState<Theme>("dark");
+// ---------------------------------------------------------------------------
+// formatRate helper
+// ---------------------------------------------------------------------------
+function formatRate(ratePerSecond: bigint): string {
+  return `${formatAmount(ratePerSecond)}/s`;
+}
 
+// ---------------------------------------------------------------------------
+// Stat card
+// ---------------------------------------------------------------------------
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="card">
+      <div className="label">{label}</div>
+      <div className="value">{value}</div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// StreamTable
+// ---------------------------------------------------------------------------
+function StreamTable({
+  tab,
+  streams,
+  busyId,
+  selectedId,
+  liveClaimable,
+  onSelect,
+  onWithdraw,
+}: {
+  tab: Tab;
+  streams: StreamRow[];
+  busyId: string | null;
+  selectedId: string | null;
+  /** Live per-second claimable map from useClaimableTicker */
+  liveClaimable: Map<string, bigint>;
+  onSelect: (id: string) => void;
+  onWithdraw: (id: bigint) => void;
+}) {
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>{tab === "employer" ? "Employee" : "Employer"}</th>
+            <th>Status</th>
+            <th>Claimable</th>
+            <th>Rate</th>
+            {tab === "employee" && <th />}
+          </tr>
+        </thead>
+        <tbody>
+          {streams.map((s) => {
+            const displayClaimable =
+              s.status_label === "Active"
+                ? (liveClaimable.get(s.id.toString()) ?? s.claimable)
+                : s.claimable;
+            return (
+              <tr
+                key={s.id.toString()}
+                tabIndex={0}
+                onClick={() => onSelect(s.id.toString())}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") onSelect(s.id.toString());
+                }}
+                style={{
+                  cursor: "pointer",
+                  background:
+                    selectedId === s.id.toString() ? "rgba(0,0,0,0.05)" : undefined,
+                }}
+                aria-selected={selectedId === s.id.toString()}
+              >
+                <td data-label="ID">{s.id.toString()}</td>
+                <td data-label={tab === "employer" ? "Employee" : "Employer"}>
+                  <code>{shortAddr(tab === "employer" ? s.employee : s.employer)}</code>
+                </td>
+                <td data-label="Status">
+                  <span className={`pill ${s.status_label}`}>{s.status_label}</span>
+                </td>
+                <td data-label="Claimable">{formatAmount(displayClaimable)}</td>
+                <td data-label="Rate">
+                  {s.status_label === "Active" ? formatRate(s.rate_per_second) : "—"}
+                </td>
+                {tab === "employee" && (
+                  <td data-label="Actions" style={{ textAlign: "right" }}>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onWithdraw(s.id);
+                      }}
+                      disabled={
+                        s.status_label !== "Active" ||
+                        displayClaimable <= 0n ||
+                        busyId !== null
+                      }
+                    >
+                      {busyId === s.id.toString() ? "…" : "Withdraw"}
+                    </button>
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard (default export)
+// ---------------------------------------------------------------------------
 export default function Dashboard() {
-  const t = useTranslations("Dashboard");
-  const locale = useLocale();
   const [address, setAddress] = useState("");
   const [tab, setTab] = useState<Tab>("employer");
   const [employerStreams, setEmployerStreams] = useState<StreamRow[]>([]);
@@ -134,6 +281,19 @@ export default function Dashboard() {
   const [paused, setPaused] = useState<boolean | null>(null);
   const [deposit, setDeposit] = useState("");
   const [creating, setCreating] = useState(false);
+  /** Stream id string selected for the detail drawer (#634). */
+  const [drawerStreamId, setDrawerStreamId] = useState<string | null>(null);
+  /** Warning message shown when CSV export may be incomplete (#635). */
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
+
+  // Toast system (#632)
+  const { toasts, pushSuccess, pushError, pushPending, resolvePending, dismiss, explorerHref } =
+    useToast();
+
+  // Live claimable ticker — runs for whatever streams are currently shown (#633)
+  const allStreams = [...employerStreams, ...employeeStreams];
+  const liveClaimable = useClaimableTicker(allStreams);
+
   const [networkMismatch, setNetworkMismatch] = useState(false);
   const [walletPassphrase, setWalletPassphrase] = useState<string | null>(null);
   const [feeEstimate, setFeeEstimate] = useState<FeeEstimate>({
@@ -149,6 +309,17 @@ export default function Dashboard() {
   const createDialogRef = useRef<HTMLDivElement | null>(null);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   useFocusTrap(createDialogRef, createDialogOpen);
+
+  // Restore persisted session
+  useEffect(() => {
+    const session = readPersistedSession();
+    if (session) {
+      setAddress(session.address);
+      setTab(session.tab);
+      void refresh(session.address);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const refresh = useCallback(async (addr: string) => {
     setLoading(true);
@@ -191,6 +362,7 @@ export default function Dashboard() {
     try {
       const addr = await ensureConnected();
       setAddress(addr);
+      writePersistedSession({ address: addr, tab });
       await checkNetwork();
       await refresh(addr);
     } catch (e) {
@@ -199,12 +371,31 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
-    // On first visit, honour OS preference; afterwards restore persisted choice.
-    const stored = readTheme();
-    const resolved: Theme = stored
-      ?? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-    setTheme(resolved);
-    applyTheme(resolved);
+    if (!STREAM_CONTRACT_ID) {
+      setError(
+        "NEXT_PUBLIC_STREAM_CONTRACT_ID is not set — copy .env.example to .env.local.",
+      );
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [min, isPaused] = await Promise.all([
+          getMinDeposit(address || "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+          getPaused(address || "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+        ]);
+        if (!cancelled) {
+          setMinDeposit(min);
+          setPaused(isPaused);
+        }
+      } catch (e) {
+        if (!cancelled) setError(String((e as Error).message ?? e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const toggle = useCallback(() => {
@@ -233,8 +424,27 @@ function SkeletonRow({ cols }: { cols: number }) {
   );
 }
 
-  const createDisabled =
-    creating || paused !== true ? creating || paused === null : true;
+  const createDisabled = creating || paused === true || paused === null;
+
+  // ---------------------------------------------------------------------------
+  // Transaction helpers (#632 – toast on success/failure, bounded polling)
+  // ---------------------------------------------------------------------------
+
+  /** Handle a PollTimeoutError or TxFailedError with the right toast. */
+  function handleTxError(toastId: string, e: unknown) {
+    if (e instanceof PollTimeoutError) {
+      resolvePending(
+        toastId,
+        "error",
+        `Transaction still pending after 60 s — check the explorer.`,
+        e.txHash,
+      );
+    } else if (e instanceof TxFailedError) {
+      resolvePending(toastId, "error", `Transaction failed`, e.txHash);
+    } else {
+      resolvePending(toastId, "error", String((e as Error).message ?? e));
+    }
+  }
 
   const invokeBlocked = networkMismatch;
 
@@ -242,10 +452,29 @@ function SkeletonRow({ cols }: { cols: number }) {
     if (await checkNetwork()) return;
     setBusyId(streamId.toString());
     setError("");
+    const toastId = pushPending(`Withdrawing stream ${streamId}…`);
     try {
       await withdraw(address, streamId);
+      resolvePending(toastId, "success", `Withdrawal complete — stream ${streamId}`);
       await refresh(address);
     } catch (e) {
+      handleTxError(toastId, e);
+      setError(String((e as Error).message ?? e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const doWithdrawAll = async () => {
+    setBusyId("all");
+    setError("");
+    const toastId = pushPending("Withdrawing all eligible streams…");
+    try {
+      await withdrawAll(address);
+      resolvePending(toastId, "success", "Withdraw all complete");
+      await refresh(address);
+    } catch (e) {
+      handleTxError(toastId, e);
       setError(String((e as Error).message ?? e));
     } finally {
       setBusyId(null);
@@ -258,8 +487,10 @@ function SkeletonRow({ cols }: { cols: number }) {
     setCreating(true);
     setError("");
     try {
-      // Re-validate against the contract before submitting.
-      const [min, isPaused] = await Promise.all([getMinDeposit(), getPaused()]);
+      const [min, isPaused] = await Promise.all([
+        getMinDeposit(address),
+        getPaused(address),
+      ]);
       setMinDeposit(min);
       setPaused(isPaused);
       if (isPaused) {
@@ -270,13 +501,21 @@ function SkeletonRow({ cols }: { cols: number }) {
         setError(`Deposit is below the minimum of ${formatAmount(min)}.`);
         return;
       }
-      // create_stream submission is handled by the create form flow.
       await refresh(address);
     } catch (e) {
       setError(String((e as Error).message ?? e));
     } finally {
       setCreating(false);
     }
+  };
+
+  // ---------------------------------------------------------------------------
+  // CSV export (#635)
+  // ---------------------------------------------------------------------------
+  const doExportCsv = () => {
+    setExportWarning(null);
+    const warning = exportStreams(employerStreams, address);
+    if (warning) setExportWarning(warning);
   };
 
   const doWithdrawAll = async () => {
@@ -290,13 +529,20 @@ function SkeletonRow({ cols }: { cols: number }) {
       setError(String((e as Error).message ?? e));
     } finally {
       setBusyId(null);
-    }
   };
+
+  // ---------------------------------------------------------------------------
+  // Drawer stream lookup (#634)
+  // ---------------------------------------------------------------------------
+  const drawerStream =
+    drawerStreamId !== null
+      ? (allStreams.find((s) => s.id.toString() === drawerStreamId) ?? null)
+      : null;
 
   const streams = tab === "employer" ? employerStreams : employeeStreams;
   const totalClaimable = streams
     .filter((s) => s.status_label === "Active")
-    .reduce((sum, s) => sum + s.claimable, 0n);
+    .reduce((sum, s) => sum + (liveClaimable.get(s.id.toString()) ?? s.claimable), 0n);
 
   const selectedStream =
     streams.find((s) => s.id.toString() === selectedStreamId) ?? null;
@@ -331,177 +577,325 @@ function SkeletonRow({ cols }: { cols: number }) {
   }, [selectedStreamId, loadHistory]);
 
   return (
-    <main id="main-content">
-      <a href="#main-content" className="skip-link">
-        Skip to content
-      </a>
-      <header>
-        <div>
-          <h1>{t("title")}</h1>
-          <div className="muted">
-            {t("contractLabel")}{" "}
-            <code>{STREAM_CONTRACT_ID ? shortAddr(STREAM_CONTRACT_ID) : t("contractUnset")}</code>{" "}
-            · {t("network")}
+    <>
+      {/* Toast overlay (#632) */}
+      <ToastList toasts={toasts} onDismiss={dismiss} explorerHref={explorerHref} />
+
+      {/* Stream detail drawer (#634) */}
+      <StreamDrawer
+        stream={drawerStream}
+        busyId={busyId}
+        onClose={() => setDrawerStreamId(null)}
+        onWithdraw={(id) => {
+          setDrawerStreamId(null);
+          void doWithdraw(id);
+        }}
+      />
+
+      <main id="main-content">
+        <a href="#main-content" className="skip-link">
+          Skip to content
+        </a>
+        <header>
+          <div>
+            <h1>PayStream Dashboard</h1>
+            <div className="muted">
+              Contract{" "}
+              <code>
+                {STREAM_CONTRACT_ID ? shortAddr(STREAM_CONTRACT_ID) : "(unset)"}
+              </code>{" "}
+              · {NETWORK}
+            </div>
           </div>
-        </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          {address && (
-            <button
-              className="secondary"
-              onClick={() => refresh(address)}
-              disabled={loading}
-              aria-label={t("refresh")}
-            >
-              {loading ? t("refreshing") : t("refresh")}
-            </button>
-          )}
-          <button onClick={connect} disabled={loading} aria-label={address ? shortAddr(address) : t("connect")}>
-            {address ? shortAddr(address) : t("connect")}
-          </button>
-        </div>
-      </header>
-
-      {networkMismatch && (
-        <div className="notice" role="alert" aria-live="polite">
-          Wallet network does not match the configured network ({NETWORK}). Submissions are
-          disabled. Switch your wallet to the configured network to continue.
-        </div>
-      )}
-
-      {error && (
-        <div className="error" role="alert">
-          {error}
-        </div>
-      )}
-
-      {paused === true && (
-        <div className="notice" role="status">
-          The contract is currently paused — new streams cannot be created.
-        </div>
-      )}
-
-      {STREAM_CONTRACT_ID && (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div className="label">Create stream</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
-            <input
-              type="text"
-              inputMode="numeric"
-              placeholder="Deposit amount"
-              aria-label="Deposit amount"
-              value={deposit}
-              onChange={(e) => setDeposit(e.target.value)}
-              disabled={creating}
-            />
-            <button
-              onClick={doCreate}
-              disabled={createDisabled || depositTooLow || invokeBlocked}
-              aria-label="Create stream"
-            >
-              {creating ? "Creating…" : "Create stream"}
-            </button>
-            <span className="muted" aria-live="polite">
-              Est. fee: {estimatedFeeDisplay}
-            </span>
-          </div>
-          {minDeposit !== null && (
-            <div className="muted" style={{ marginTop: 8 }}>
-              Minimum deposit: {formatAmount(minDeposit)}
-            </div>
-          )}
-          {depositTooLow && deposit.trim() !== "" && (
-            <div className="muted" style={{ marginTop: 4 }}>
-              Deposit must be at least {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
-            </div>
-          )}
-          {feeEstimate.reason && (
-            <div className="muted" role="status" style={{ marginTop: 4 }}>
-              Fee simulation failed: {feeEstimate.reason}
-            </div>
-          )}
-          <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
-            <input
-              type="checkbox"
-              checked={feeBump}
-              onChange={(e) => setFeeBump(e.target.checked)}
-              aria-label="Enable fee bump for congestion"
-            />
-            <span className="muted">Fee bump for congestion</span>
-          </label>
-        </div>
-      )}
-
-      {!address ? (
-        <div className="notice">{t("connectNotice")}</div>
-      ) : (
-        <>
-          <div className="tabs" role="tablist" aria-label="Stream views">
-            <button
-              role="tab"
-              aria-selected={tab === "employer"}
-              className={tab === "employer" ? "active" : ""}
-              onClick={() => setTab("employer")}
-            >
-              {t("tabs.employer", { count: employerStreams.length })}
-            </button>
-            <button
-              role="tab"
-              aria-selected={tab === "employee"}
-              className={tab === "employee" ? "active" : ""}
-              onClick={() => setTab("employee")}
-            >
-              {t("tabs.employee", { count: employeeStreams.length })}
-            </button>
-          </div>
-
-          {tab === "employer" ? (
-            <div className="cards">
-              <Stat label={t("stats.streams")} value={String(employerStreams.length)} />
-              <Stat
-                label={t("stats.burnRate")}
-                value={formatRate(burnRate(employerStreams), locale)}
-              />
-              <Stat label={t("stats.totalClaimable")} value={formatAmount(totalClaimable, locale)} />
-              <Stat
-                label={t("stats.totalRemaining")}
-                value={formatAmount(
-                  employerStreams.reduce((s, x) => s + x.remaining, 0n),
-                  locale,
-                )}
-              />
-            </div>
-          ) : (
-            <div className="cards">
-              <Stat label={t("stats.streams")} value={String(employeeStreams.length)} />
-              <Stat label={t("stats.claimableNow")} value={formatAmount(totalClaimable, locale)} />
-            </div>
-          )}
-
-          {tab === "employee" && totalClaimable > 0n && (
-            <p>
+          <div style={{ display: "flex", gap: 8 }}>
+            {address && (
               <button
-                onClick={doWithdrawAll}
-                disabled={busyId !== null || invokeBlocked}
-                aria-label={t("withdrawAll")}
+                className="secondary"
+                onClick={() => refresh(address)}
+                disabled={loading}
+                aria-label={t("refresh")}
               >
-                {busyId === "all" ? t("withdrawing") : t("withdrawAll")}
+                {loading ? t("refreshing") : t("refresh")}
               </button>
-              <span className="muted" aria-live="polite" style={{ marginLeft: 8 }}>
+            )}
+            <button
+              onClick={connect}
+              disabled={loading}
+              aria-label={address ? shortAddr(address) : t("connect")}
+            >
+              {address ? shortAddr(address) : t("connect")}
+            </button>
+          </div>
+        </header>
+
+        {networkMismatch && (
+          <div className="notice" role="alert" aria-live="polite">
+            Wallet network does not match the configured network ({NETWORK}). Submissions are
+            disabled. Switch your wallet to the configured network to continue.
+          </div>
+        )}
+
+        {error && (
+          <div className="error" role="alert">
+            {error}
+          </div>
+        )}
+
+        {paused === true && (
+          <div className="notice" role="status">
+            The contract is currently paused — new streams cannot be created.
+          </div>
+        )}
+
+        {STREAM_CONTRACT_ID && (
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="label">Create stream</div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="Deposit amount"
+                aria-label="Deposit amount"
+                value={deposit}
+                onChange={(e) => setDeposit(e.target.value)}
+                disabled={creating}
+              />
+              <button
+                onClick={doCreate}
+                disabled={createDisabled || depositTooLow || invokeBlocked}
+                aria-label="Create stream"
+              >
+                {creating ? "Creating…" : "Create stream"}
+              </button>
+              <span className="muted" aria-live="polite">
                 Est. fee: {estimatedFeeDisplay}
               </span>
-            </p>
-          )}
+            </div>
+            {minDeposit !== null && (
+              <div className="muted" style={{ marginTop: 8 }}>
+                Minimum deposit: {formatAmount(minDeposit)}
+              </div>
+            )}
+            {depositTooLow && deposit.trim() !== "" && (
+              <div className="muted" style={{ marginTop: 4 }}>
+                Deposit must be at least {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
+              </div>
+            )}
+            {feeEstimate.reason && (
+              <div className="muted" role="status" style={{ marginTop: 4 }}>
+                Fee simulation failed: {feeEstimate.reason}
+              </div>
+            )}
+            <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={feeBump}
+                onChange={(e) => setFeeBump(e.target.checked)}
+                aria-label="Enable fee bump for congestion"
+              />
+              <span className="muted">Fee bump for congestion</span>
+            </label>
+          </div>
+        )}
 
-          {streams.length === 0 ? (
-            <div className="notice">{t("empty", { tab: t(`tabNames.${tab}`) })}</div>
-          ) : (
-            <>
+        {!address ? (
+          <div className="notice">{t("connectNotice")}</div>
+        ) : (
+          <>
+            <div className="tabs" role="tablist" aria-label="Stream views">
+              <button
+                role="tab"
+                aria-selected={tab === "employer"}
+                className={tab === "employer" ? "active" : ""}
+                onClick={() => setTab("employer")}
+              >
+                {t("tabs.employer", { count: employerStreams.length })}
+              </button>
+              <button
+                role="tab"
+                aria-selected={tab === "employee"}
+                className={tab === "employee" ? "active" : ""}
+                onClick={() => setTab("employee")}
+              >
+                {t("tabs.employee", { count: employeeStreams.length })}
+              </button>
+            </div>
+
+            {tab === "employer" ? (
+              <div className="cards">
+                <Stat label={t("stats.streams")} value={String(employerStreams.length)} />
+                <Stat
+                  label={t("stats.burnRate")}
+                  value={formatRate(burnRate(employerStreams), locale)}
+                />
+                <Stat label={t("stats.totalClaimable")} value={formatAmount(totalClaimable, locale)} />
+                <Stat
+                  label={t("stats.totalRemaining")}
+                  value={formatAmount(
+                    employerStreams.reduce((s, x) => s + x.remaining, 0n),
+                    locale,
+                  )}
+                />
+              </div>
+            ) : (
+              <div className="cards">
+                <Stat label={t("stats.streams")} value={String(employeeStreams.length)} />
+                <Stat label={t("stats.claimableNow")} value={formatAmount(totalClaimable, locale)} />
+              </div>
+            )}
+
+            {tab === "employee" && totalClaimable > 0n && (
+              <p>
+                <button
+                  onClick={doWithdrawAll}
+                  disabled={busyId !== null || invokeBlocked}
+                  aria-label={t("withdrawAll")}
+                >
+                  {busyId === "all" ? t("withdrawing") : t("withdrawAll")}
+                </button>
+                <span className="muted" aria-live="polite" style={{ marginLeft: 8 }}>
+                  Est. fee: {estimatedFeeDisplay}
+                </span>
+              </p>
+            )}
+
+        {error && <div className="error">{error}</div>}
+        {exportWarning && (
+          <div className="notice" style={{ marginBottom: 16 }}>
+            {exportWarning}
+          </div>
+        )}
+
+        {paused === true && (
+          <div className="notice">
+            The contract is currently paused — new streams cannot be created.
+          </div>
+        )}
+
+        {lowBalanceStreams.length > 0 && (
+          <div className="low-balance-banner">
+            <div className="banner-body">
+              Low balance on {lowBalanceStreams.length} stream
+              {lowBalanceStreams.length !== 1 ? "s" : ""}:
+              <ul>
+                {lowBalanceStreams.map((s) => (
+                  <li key={s.id.toString()}>
+                    Stream {s.id.toString()} — {formatAmount(s.remaining)} remaining
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {STREAM_CONTRACT_ID && (
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="label">Create stream</div>
+            <div
+              style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="Deposit amount"
+                value={deposit}
+                onChange={(e) => setDeposit(e.target.value)}
+                disabled={creating}
+              />
+              <button onClick={doCreate} disabled={createDisabled || depositTooLow}>
+                {creating ? "Creating…" : "Create stream"}
+              </button>
+            </div>
+            {minDeposit !== null && (
+              <div className="muted" style={{ marginTop: 8 }}>
+                Minimum deposit: {formatAmount(minDeposit)}
+              </div>
+            )}
+            {depositTooLow && deposit.trim() !== "" && (
+              <div className="muted" style={{ marginTop: 4 }}>
+                Deposit must be at least{" "}
+                {minDeposit !== null ? formatAmount(minDeposit) : "the minimum"}.
+              </div>
+            )}
+          </div>
+        )}
+
+        {!address ? (
+          <div className="notice">Connect your wallet to view streams.</div>
+        ) : (
+          <>
+            <div className="tabs">
+              <button
+                className={tab === "employer" ? "active" : ""}
+                onClick={() => {
+                  setTab("employer");
+                  writePersistedSession({ address, tab: "employer" });
+                }}
+              >
+                Employer ({employerStreams.length})
+              </button>
+              <button
+                className={tab === "employee" ? "active" : ""}
+                onClick={() => {
+                  setTab("employee");
+                  writePersistedSession({ address, tab: "employee" });
+                }}
+              >
+                Employee ({employeeStreams.length})
+              </button>
+            </div>
+
+            {tab === "employer" ? (
+              <div className="cards">
+                <Stat label="Streams" value={String(employerStreams.length)} />
+                <Stat
+                  label="Burn rate"
+                  value={formatRate(burnRate(employerStreams))}
+                />
+                <Stat label="Total claimable" value={formatAmount(totalClaimable)} />
+                <Stat
+                  label="Total remaining"
+                  value={formatAmount(
+                    employerStreams.reduce((s, x) => s + x.remaining, 0n),
+                  )}
+                />
+              </div>
+            ) : (
+              <div className="cards">
+                <Stat label="Streams" value={String(employeeStreams.length)} />
+                <Stat label="Claimable now" value={formatAmount(totalClaimable)} />
+              </div>
+            )}
+
+            {/* Employer actions bar: CSV export (#635) */}
+            {tab === "employer" && employerStreams.length > 0 && (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+                <button className="secondary" onClick={doExportCsv}>
+                  Export CSV
+                </button>
+              </div>
+            )}
+
+            {tab === "employee" && totalClaimable > 0n && (
+              <p>
+                <button onClick={doWithdrawAll} disabled={busyId !== null}>
+                  {busyId === "all" ? "Withdrawing…" : "Withdraw all"}
+                </button>
+              </p>
+            )}
+
+            {streams.length === 0 ? (
+              <div className="notice">
+                No {tab === "employer" ? "employer" : "employee"} streams found.
+              </div>
+            ) : (
               <StreamTable
                 tab={tab}
                 streams={streams}
                 busyId={busyId}
-                selectedId={selectedStreamId}
-                onSelect={setSelectedStreamId}
+                selectedId={drawerStreamId}
+                liveClaimable={liveClaimable}
+                onSelect={(id) => setDrawerStreamId(id)}
                 onWithdraw={doWithdraw}
                 invokeBlocked={invokeBlocked}
                 estimatedFee={estimatedFeeDisplay}
@@ -1328,6 +1722,8 @@ function StreamTable({
             <th scope="col">{t("table.status")}</th>
             <th scope="col">{t("table.claimable")}</th>
             <th scope="col">{t("table.burnRate")}</th>
+            {/* PROD-59: show pause reason column in the employee tab */}
+            {tab === "employee" && <th scope="col">Pause reason</th>}
             {tab === "employee" && <th scope="col">Actions</th>}
             {tab === "employer" && <th scope="col">Actions</th>}
           </tr>
@@ -1375,6 +1771,14 @@ function StreamTable({
                   ? formatRate(s.rate_per_second, locale)
                   : t("table.dash")}
               </td>
+              {/* PROD-59: pause reason cell, visible in employee tab only */}
+              {tab === "employee" && (
+                <td data-label="Pause reason">
+                  {s.status_label === "Paused" && s.pause_reason
+                    ? s.pause_reason
+                    : "—"}
+                </td>
+              )}
               {tab === "employee" && (
                 <td style={{ textAlign: "right" }}>
                   <button

@@ -9,6 +9,11 @@ PayStream uses Soroban's native WASM upgrade mechanism. The contract address nev
 3. **Call `upgrade`** on the deployed contract with the new WASM hash (admin only)
 4. **Call `migrate`** if the new version requires data-model changes (admin only; idempotent, version-gated, and bounded per call — see below)
 
+> **Version migration guides:** for the storage and ABI changes between releases, see
+> [`docs/migration/v0.1-to-v0.2.md`](migration/v0.1-to-v0.2.md) and
+> [`docs/migration/v0.2-to-v0.3.md`](migration/v0.2-to-v0.3.md) (vesting and split streams,
+> including the pre-upgrade snapshot step).
+>
 > **Admin runbook:** for the concrete, copy-paste timelock flow
 > (propose → wait → execute → migrate → verify), see
 > [`docs/upgrade-runbook.md`](upgrade-runbook.md). That runbook is the

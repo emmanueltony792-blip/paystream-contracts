@@ -20,6 +20,10 @@ Thank you for contributing to PayStream — a Soroban smart contract system for 
 - [Claiming a Bounty](#claiming-a-bounty)
 - [Questions & Discussions](#questions--discussions)
 - [Pull Request Process](#pull-request-process)
+- [Git Hooks](#git-hooks)
+  - [Pre-commit hook](#pre-commit-hook)
+  - [Pre-push secret scanning hook (optional)](#pre-push-secret-scanning-hook-optional)
+- [Secret Scanning (gitleaks)](#secret-scanning-gitleaks)
 - [Required Status Checks & Merge Gate](#required-status-checks--merge-gate)
 - [Changelog](#changelog)
 - [SDK Bindings](#sdk-bindings)
@@ -410,13 +414,15 @@ make test        # cargo test
 
 ### Pre-commit hooks (recommended)
 
-To avoid CI failures due to formatting or linting issues, install the pre-commit hook that automatically runs `cargo fmt --check` and `cargo clippy` before each commit:
+To avoid CI failures due to formatting or linting issues, install the repo-managed pre-commit hook. `make setup-hooks` copies [`scripts/pre-commit-hook.sh`](scripts/pre-commit-hook.sh) into `.git/hooks/pre-commit` and marks it executable:
 
 ```bash
 make setup-hooks
 ```
 
-The hook will prevent commits that fail formatting or linting checks. If you need to bypass the hook temporarily (e.g., for a work-in-progress commit), use:
+The hook runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` before each commit. Fix issues with `cargo fmt` / `cargo clippy`, then retry the commit.
+
+CI does not depend on local hooks; it enforces the same checks in GitHub Actions. To bypass the hook temporarily (for example, a local WIP commit), use:
 
 ```bash
 git commit --no-verify
@@ -512,6 +518,82 @@ The protection rules are applied by a script so they can be audited and reproduc
 - Run it after adding, renaming, or removing a workflow job so the required-check list stays in sync with CI.
 - If a required check is stuck as "Expected — Waiting for status to be reported", the usual cause is a renamed job or a workflow that no longer runs on `pull_request`; re-run the script and confirm the job name matches.
 - Maintainers should audit the protection settings whenever a workflow file changes; contributors can flag a mismatch in the PR description.
+
+---
+
+## Git Hooks
+
+Hooks are a local convenience that catch problems before they reach CI. **CI never depends on local hooks** — every check the hooks run is also executed independently in CI, so contributors who skip or don't install hooks are still gated by the same rules on their PR.
+
+### Pre-commit hook
+
+`scripts/pre-commit-hook.sh` runs the fast local checks before each commit:
+
+- `cargo fmt --check` — fails if formatting differs from `rustfmt`
+- `cargo clippy` — fails on any clippy warning
+
+Install it with:
+
+```bash
+make setup-hooks
+```
+
+This target symlinks `scripts/pre-commit-hook.sh` into `.git/hooks/pre-commit` (replacing any existing hook at that path). Re-run it after pulling changes to the hook script.
+
+To bypass the hook temporarily (e.g. for a work-in-progress commit), use:
+
+```bash
+git commit --no-verify
+```
+
+Bypassed commits are still checked by CI when you open or update a PR.
+
+### Pre-push secret scanning hook (optional)
+
+An optional pre-push hook runs gitleaks over the commits you are about to push, so credentials are caught before they leave your machine. Enable it with:
+
+```bash
+make setup-secret-scan-hook
+```
+
+This symlinks `scripts/pre-push-secret-scan-hook.sh` into `.git/hooks/pre-push`. To skip it for a single push, use `git push --no-verify`.
+
+---
+
+## Secret Scanning (gitleaks)
+
+The repository uses [gitleaks](https://github.com/gitleaks/gitleaks) to detect accidentally committed credentials (API keys, tokens, private keys, and similar secrets).
+
+### In CI
+
+The `Secret Scan` workflow (`.github/workflows/secret-scan.yml`) runs gitleaks:
+
+- on every pull request, and
+- on a schedule (nightly), to catch secrets introduced by history rewrites or newly published leak databases.
+
+**Any finding fails the workflow and blocks the PR.** If gitleaks reports a finding, remove the secret from your branch, rotate the credential immediately (assume it is compromised), and — if it is already in history — coordinate with a maintainer on history rewriting. Never add a real secret to `.gitleaks.toml` allowlists; only false-positive patterns belong there.
+
+### Running locally
+
+Install gitleaks (see the [gitleaks releases](https://github.com/gitleaks/gitleaks/releases)), then:
+
+```bash
+# Scan the full repository history
+gitleaks detect --redact
+
+# Scan only staged changes before committing
+gitleaks protect --staged --redact
+```
+
+`--redact` masks any detected secret in the output so it is not echoed to your terminal or logs.
+
+### Pre-push hook
+
+To run the scan automatically before every push, enable the optional hook described in [Pre-push secret scanning hook](#pre-push-secret-scanning-hook-optional):
+
+```bash
+make setup-secret-scan-hook
+```
 
 ---
 

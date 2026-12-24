@@ -15,27 +15,45 @@ export ADMIN_ADDRESS=$(stellar keys address "$ADMIN")
 
 > Every admin call consumes the current admin nonce. **Always read the nonce immediately before each admin call** and never reuse a value — a stale nonce fails with E009.
 
-## 0. Mainnet deployment
+## 0. Deployment environments (testnet vs mainnet)
 
-Mainnet deploys are **never automatic**. The release workflow only runs a dry-run check against the mainnet RPC on tag push; the real deploy is a separate manual `workflow_dispatch`.
+PayStream uses GitHub Environments to scope deployment secrets and approvals:
 
-### 0.1 Automatic dry-run (on tag push)
+| Environment | Secrets/vars scope | Approval gate | Used by |
+|---|---|---|---|
+| `testnet` | `TESTNET_ADMIN_SECRET`, optional `TESTNET_DRY_RUN` repo variable | No required reviewer by default (can be enabled) | `release.yml` job `deploy-testnet` |
+| `mainnet` | `MAINNET_ADMIN_SECRET` (and any mainnet RPC/passphrase vars if configured as environment vars) | **Required reviewer approval before deploy** | `release.yml` job `deploy-mainnet` |
+
+Configure in GitHub: **Settings -> Environments -> New environment** for `testnet` and `mainnet`. Move deploy secrets into the matching environment (not repository-wide) so a testnet run cannot read mainnet credentials and vice versa. For `mainnet`, enable **Required reviewers** (and optionally a wait timer / deployment branch rule) so the manual deploy pauses for approval.
+
+## 0.1 Testnet deploy (release tag)
+
+Testnet deploy runs from `release.yml` on version tags after the release build. It uses the `testnet` environment. When `TESTNET_ADMIN_SECRET` is set and `TESTNET_DRY_RUN` is not `true`, the workflow deploys, verifies the deployed WASM hash, and opens a PR updating `docs/testnet.md` (it does not push directly to `main`).
+
+After the PR is opened, run/confirm the `verify-deploy` check for the new contract IDs before merging the docs PR.
+
+## 0.2 Mainnet deployment
+
+Mainnet deploys are **never automatic**. The release workflow only runs a dry-run check against the mainnet RPC on tag push; the real deploy is a separate manual `workflow_dispatch` gated by the `mainnet` environment.
+
+### 0.2.1 Automatic dry-run (on tag push)
 
 The `mainnet-dry-run` job runs after `release` and executes `stellar contract deploy --dry-run` against the mainnet RPC. It fails the workflow if the dry-run returns a non-zero exit code, catching misconfigured environment variables before any real deploy.
 
-### 0.2 Manual mainnet deploy
+### 0.2.2 Manual mainnet deploy
 
-Trigger the manual deploy workflow from the Actions tab (or via `gh`):
+Trigger the manual deploy from the Actions tab (Release workflow, `workflow_dispatch`) with `deploy_mainnet=true` (or via `gh`):
 
 ```bash
-gh workflow run deploy-mainnet.yml --ref <TAG>
+gh workflow run release.yml --ref <TAG> -f deploy_mainnet=true
 ```
 
-Before dispatching, confirm:
+Before dispatching/approving, confirm:
 
 - [ ] The `mainnet-dry-run` job passed on the target tag
-- [ ] `MAINNET_RPC_URL`, `MAINNET_NETWORK_PASSPHRASE`, and the deployer identity secrets are set
+- [ ] `MAINNET_ADMIN_SECRET` is set in the `mainnet` GitHub Environment (not repo-wide)
 - [ ] The WASM hash matches the audited build and the pinned value in `deploy/expected-hashes.txt` (see [WASM hash pinning](#wasm-hash-pinning))
+- [ ] A maintainer approves the `mainnet` environment deployment gate
 
 Then deploy and verify:
 
@@ -45,6 +63,13 @@ export STREAM_ID=<STREAM_CONTRACT_ID>
 
 stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK" -- version
 ```
+
+## Keeper bot operations
+
+Keeper bots drive the three permissionless/administrative lifecycle calls
+`settle_stream`, `expire_streams`, and `archive_stream`. See the
+[keeper-bot runbook](keeper-bot-runbook.md) for scheduling, eligibility
+queries (SC-53, SC-101), and failure handling.
 
 ## 0.3 WASM hash pinning
 
@@ -439,6 +464,32 @@ The indexer test suite covers:
 - **Reprocess same ledger** — ingesting a ledger twice inserts each event once.
 - **Restart mid-stream** — a fresh process resumes from the persisted high-water-mark with no loss.
 - **Out-of-order delivery** — events delivered out of order are stored once and the high-water-mark advances monotonically.
+
+## 7. Testnet uptime monitoring
+
+A scheduled synthetic check probes the deployed testnet contract every 15 minutes and alerts the ops monitoring channel on RPC or contract errors.
+
+- **Workflow:** `.github/workflows/testnet-uptime.yml` (cron `*/15 * * * *`, plus manual `workflow_dispatch`).
+- **Probe script:** `scripts/testnet-uptime-check.sh` — calls the read-only `version` entrypoint with a bounded timeout and fails on a non-zero exit, a timeout, or non-numeric output.
+- **Alerting:** failures POST a JSON payload to `ALERT_WEBHOOK_URL` (Slack/Discord-compatible) and are always echoed to stderr. The workflow run itself also fails, so GitHub's Actions failure notification fires.
+
+Required configuration:
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `TESTNET_STREAM_ID` | repo variable | Deployed testnet stream contract ID |
+| `OPS_ALERT_WEBHOOK_URL` | repo secret | Monitoring channel webhook URL |
+| `OPS_ALERT_CHANNEL` | repo variable (optional) | Channel label in the alert payload (default `ops`) |
+
+Run the probe manually:
+
+```bash
+export STREAM_ID=<TESTNET_STREAM_CONTRACT_ID>
+export ALERT_WEBHOOK_URL=<MONITORING_WEBHOOK_URL>   # optional
+./scripts/testnet-uptime-check.sh
+```
+
+Exit codes: `0` healthy, `1` RPC/contract error (alert emitted), `2` missing `STREAM_ID`.
 
 ## 7. Branch protection audit and remediation
 

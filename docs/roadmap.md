@@ -30,6 +30,8 @@ Security and correctness work required before real funds are streamed.
 - **SEC-01** — Complete an external security audit and resolve all findings
 - **SEC-02** — Address audit follow-ups and publish the report under `audits/`
 - Stable error codes and event schema documented in [api-reference.md](api-reference.md)
+- **OPS-28** — Operations readiness (runbooks, monitoring, incident response)
+- Go-live gate: [mainnet-launch-checklist.md](mainnet-launch-checklist.md)
 
 ## v0.3 — Advanced features
 
@@ -38,6 +40,10 @@ Features that make continuous payroll practical without manual intervention.
 - **Vesting** — cliff and linear vesting schedules on streams
 - **Auto top-up** — PROD-13 (#122): employer-authorized recurring top-ups
 - **Notional / compounding interest** — SC-98 (#466): researched and **out of scope for v0.3**; streams stay linear. Yield-bearing streams would require an external oracle/price feed, adding a trust and liveness dependency the contract does not otherwise have. Decision recorded in [ADR-005](adr/005-notional-interest.md); revisit for v1.0+ if a follow-up design issue is opened.
+- **Public stream explorer (PROD-56)** — Opt-in public aggregate stats with per-employer opt-out privacy flag (`set_explorer_private` / `get_explorer_private`). Caching/CDN design documented in [ADR-006](adr/ADR-006-public-stream-explorer.md).
+- **Employer approval workflow (PROD-57)** — Propose → approve two-step stream creation for organisations requiring a second signatory (`propose_stream` → `approve_stream`). Auditable on-chain trail via `strm_prop` / `strm_appr` events. Documented in [ADR-007](adr/ADR-007-employer-approval-workflow.md).
+- **Salary negotiation / rate update requests (PROD-58)** — Employee submits a rate-update request on-chain (`request_rate_update`); employer accepts or rejects it (`accept_rate_request` / `reject_rate_request`). Full history via `rate_req` / `rate_acc` / `rate_rej` events. Documented in [docs/salary-negotiation.md](salary-negotiation.md).
+- **Pause reason surfacing (PROD-59)** — `pause_stream` now accepts an optional reason stored in cold data and emitted via the `pause_rsn` event. Employee dashboard shows the reason in the Paused row; notification service includes it in alerts. Documented in [docs/pause-reason-notifications.md](pause-reason-notifications.md).
 - Improved query endpoints for indexers and dashboards
 
 ## v1.0 — Mainnet launch

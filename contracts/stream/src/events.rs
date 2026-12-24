@@ -345,6 +345,74 @@ pub fn stream_immutable(env: &Env, id: u64) {
         .publish((symbol_short!("v1"), symbol_short!("immut"), id), ());
 }
 
+/// Emitted when an employer changes their public explorer privacy setting (PROD-56).
+pub fn explorer_privacy_changed(env: &Env, employer: &Address, private: bool) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("exp_priv"), employer.clone()),
+        private,
+    );
+}
+
+/// Emitted when an employer proposes a new stream pending second-approver sign-off (PROD-57).
+pub fn stream_proposed(env: &Env, nonce: u64, employer: &Address, employee: &Address) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("strm_prop"), nonce),
+        (employer.clone(), employee.clone()),
+    );
+}
+
+/// Emitted when a second approver approves and submits a pending stream proposal (PROD-57).
+pub fn stream_approved(env: &Env, stream_id: u64, approver: &Address, nonce: u64) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("strm_appr"), stream_id),
+        (approver.clone(), nonce),
+    );
+}
+
+/// Emitted when an employer registers or changes their stream approver (PROD-57).
+pub fn stream_approver_changed(env: &Env, employer: &Address, new_approver: &Address) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("appr_chg"), employer.clone()),
+        new_approver.clone(),
+    );
+}
+
+/// Emitted when an employee submits a rate-update request (PROD-58).
+pub fn rate_request_submitted(env: &Env, stream_id: u64, requested_rate: i128) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("rate_req"), stream_id),
+        requested_rate,
+    );
+}
+
+/// Emitted when an employer accepts an employee's rate-update request (PROD-58).
+pub fn rate_request_accepted(env: &Env, stream_id: u64, old_rate: i128, new_rate: i128) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("rate_acc"), stream_id),
+        (old_rate, new_rate),
+    );
+}
+
+/// Emitted when an employee's rate-update request is rejected by the employer (PROD-58).
+pub fn rate_request_rejected(env: &Env, stream_id: u64) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("rate_rej"), stream_id),
+        (),
+    );
+}
+
+/// Emitted when a stream is paused with an explicit reason (PROD-59).
+///
+/// The employee dashboard and notification service subscribe to this event
+/// to display the reason to the affected employee. When no reason is set,
+/// this event is not emitted (use the standard `status` event instead).
+pub fn stream_paused_with_reason(env: &Env, stream_id: u64, reason: &soroban_sdk::String) {
+    env.events().publish(
+        (symbol_short!("v1"), symbol_short!("pause_rsn"), stream_id),
+        reason.clone(),
+    );
+}
+
 /// Emitted by `pay_bonus` when the employer sends a one-time bonus to the
 /// stream's current receipt holder outside of the streaming rate (PROD-63).
 ///

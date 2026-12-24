@@ -46,6 +46,23 @@ In two steps: the current admin calls `propose_admin` with the current nonce, th
 **12. How is the contract upgraded?**
 The admin proposes a new WASM hash with `propose_upgrade`; after a 48-hour timelock it is applied with `execute_upgrade`. Stream state is preserved. See [`upgrade`](api-reference.md#upgrade) and the [upgrade guide](upgrade-guide.md).
 
+## Fees, rate limits, batches and receipts
+
+**20. Are there protocol fees?**
+Yes, optionally. The admin configures a fee in basis points plus a treasury address with `set_protocol_fee`; read the current setting with `get_protocol_fee`. The fee is deducted from the deposit at creation time, so the stream holds the net amount (`deposit - fee`) and the fee is forwarded to the treasury. Fees default to zero (disabled). Changing the fee only affects streams created afterwards. See [`set_protocol_fee`](api-reference.md#set_protocol_fee).
+
+**21. Why did `create_stream` fail with a rate-limit error?**
+Stream creation is rate limited per employer per ledger: the contract keeps a temporary counter keyed by `(employer, ledger sequence)` and rejects the call once the configured limit is reached. The counter resets on the next ledger, so retry in a later ledger or split the work across transactions. See [rate-limit design](rate-limit-design.md).
+
+**22. Are batch calls atomic?**
+Yes. `batch_create` and `batch_cancel` run inside a single contract invocation: if any item in the batch fails validation or auth, the whole call reverts and no stream is created, cancelled or refunded. Size batches within the contract's maximum batch size and expect all-or-nothing semantics when handling errors. See [`batch_create`](api-reference.md#batch_create) and [`batch_cancel`](api-reference.md#batch_cancel).
+
+**23. Can a stream receipt be transferred?**
+Yes. The receipt is a separate ownership record: the current receipt owner authorises `transfer_receipt`, after which the new owner is the only address allowed to withdraw or cancel that stream. Query the owner with `receipt_owner`. Transferring a receipt does not move any tokens by itself. See [`transfer_receipt`](api-reference.md#transfer_receipt).
+
+**24. Do upgrades change stream state or the event schema?**
+No. Upgrades replace only the WASM; all stream, receipt and admin storage is preserved, and `migrate` backfills any new fields in bounded batches (`MIGRATE_BATCH_SIZE`). Indexers should read `contract_event_version` to detect event-schema changes. See [FAQ 12](#upgrade-process) and the [upgrade guide](upgrade-guide.md).
+
 ## Error codes
 
 **13. Where can I find the meaning of an error code like `E017`?**

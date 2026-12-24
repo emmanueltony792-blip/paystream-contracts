@@ -8,6 +8,19 @@ Indexer-facing record of event schema changes. **Process:** any PR that adds, re
 
 Each entry lists the event, the change (added field / renamed topic / removed field) and migration steps for indexers.
 
+### v1.3 (2026-10-25) — public explorer, approval workflow, salary negotiation, pause reason
+
+| Event | Change | Migration |
+|-------|--------|-----------|
+| `exp_priv` | Added event `["v1", "exp_priv", <employer>]` with data `bool` (PROD-56) | Indexers building the public stream listing must filter out employers with `exp_priv == true` |
+| `strm_prop` | Added event `["v1", "strm_prop", <nonce>]` with data `[employer, employee]` (PROD-57) | Additive; indexers can track pending proposals by nonce |
+| `strm_appr` | Added event `["v1", "strm_appr", <stream_id>]` with data `[approver, nonce]` (PROD-57) | Additive; ties approval back to proposal via nonce |
+| `appr_chg` | Added event `["v1", "appr_chg", <employer>]` with data `new_approver` (PROD-57) | Additive |
+| `rate_req` | Added event `["v1", "rate_req", <stream_id>]` with data `requested_rate` (PROD-58) | Additive; employer dashboards surface pending requests |
+| `rate_acc` | Added event `["v1", "rate_acc", <stream_id>]` with data `[old_rate, new_rate]` (PROD-58) | Additive; also accompanied by the existing `rate_upd` event |
+| `rate_rej` | Added event `["v1", "rate_rej", <stream_id>]` with no data (PROD-58) | Additive |
+| `pause_rsn` | Added event `["v1", "pause_rsn", <stream_id>]` with data `reason: String` (PROD-59) | Additive; only emitted when a reason is provided; fall back to `status` event for reason-less pauses |
+
 ### v1.3 (2026-10-18) — token contract version event
 
 | Event | Change | Migration |
@@ -701,6 +714,21 @@ Emitted by `migrate` while backfilling indexes for legacy streams. Bounded per c
 }
 ```
 
+---
+
+### exp_priv
+
+Emitted when an employer changes their public explorer privacy setting (PROD-56).
+When `private` is `true`, the employer's streams are excluded from the public stream
+listing. Aggregate protocol stats always include all streams regardless of this flag.
+
+**Topic**: `["v1", "exp_priv", <employer_address>]`
+
+**Data**:
+- `private` (bool): `true` when the employer has opted out of the public explorer
+
+---
+
 ### metadata_set
 
 Emitted by the token contract's `set_metadata` when the token's identity
@@ -720,6 +748,149 @@ contract behaviour.
 {
   "topic": ["metadata_set"],
   "data": ["PayStream Token", "PAY", 7]
+}
+```
+
+---
+
+### strm_prop
+
+Emitted when an employer proposes a new stream pending second-approver sign-off (PROD-57).
+The approver subscribes to this event to know a proposal awaits their confirmation.
+
+**Topic**: `["v1", "strm_prop", <nonce>]`
+
+**Data**:
+- `employer` (Address): The employer who created the proposal
+- `employee` (Address): The intended employee for the stream
+
+**Example**:
+```json
+{
+  "topic": ["v1", "strm_prop", 7],
+  "data": ["GABCD...", "GEFGH..."]
+}
+```
+
+---
+
+### strm_appr
+
+Emitted when a second approver approves and submits a pending stream proposal (PROD-57).
+Ties the approval back to the original proposal via `nonce`.
+
+**Topic**: `["v1", "strm_appr", <stream_id>]`
+
+**Data**:
+- `approver` (Address): The approver who signed off on the proposal
+- `nonce` (u64): The proposal nonce that was approved
+
+**Example**:
+```json
+{
+  "topic": ["v1", "strm_appr", 42],
+  "data": ["GAPPR...", 7]
+}
+```
+
+---
+
+### appr_chg
+
+Emitted when an employer registers or replaces their designated stream approver (PROD-57).
+
+**Topic**: `["v1", "appr_chg", <employer_address>]`
+
+**Data**:
+- `new_approver` (Address): The newly registered approver address
+
+**Example**:
+```json
+{
+  "topic": ["v1", "appr_chg", "GABCD..."],
+  "data": "GAPPR..."
+}
+```
+
+---
+
+### rate_req
+
+Emitted when an employee submits a rate-update request to their employer (PROD-58).
+The employer dashboard subscribes to this event to surface pending rate requests.
+
+**Topic**: `["v1", "rate_req", <stream_id>]`
+
+**Data**:
+- `requested_rate` (i128): The rate per second being requested by the employee
+
+**Example**:
+```json
+{
+  "topic": ["v1", "rate_req", 1],
+  "data": 2000000
+}
+```
+
+---
+
+### rate_acc
+
+Emitted when an employer accepts an employee's rate-update request (PROD-58).
+The stream's rate has been updated to `new_rate` at the time this event is emitted.
+
+**Topic**: `["v1", "rate_acc", <stream_id>]`
+
+**Data**:
+- `old_rate` (i128): The rate per second before the update
+- `new_rate` (i128): The rate per second after the update
+
+**Example**:
+```json
+{
+  "topic": ["v1", "rate_acc", 1],
+  "data": [1000000, 2000000]
+}
+```
+
+---
+
+### rate_rej
+
+Emitted when an employer rejects an employee's rate-update request (PROD-58).
+The stream's rate is unchanged.
+
+**Topic**: `["v1", "rate_rej", <stream_id>]`
+
+**Data**: (empty)
+
+**Example**:
+```json
+{
+  "topic": ["v1", "rate_rej", 1],
+  "data": null
+}
+```
+
+---
+
+### pause_rsn
+
+Emitted when a stream is paused with an explicit reason (PROD-59). The employee
+dashboard and notification service subscribe to this event to surface the reason
+to the affected employee. When no reason is provided, this event is not emitted
+(use the standard `status` event instead to detect the pause).
+
+**Topic**: `["v1", "pause_rsn", <stream_id>]`
+
+**Data**:
+- `reason` (String): The employer-supplied reason for pausing the stream
+
+**Example**:
+```json
+{
+  "topic": ["v1", "pause_rsn", 1],
+  "data": "Payroll review in progress — stream paused pending verification."
 }
 ```
 
@@ -873,6 +1044,7 @@ without failing ingestion.
 | v1.1 | 2026-10-04 | Added `metadata_updated`, `split_vest_created` |
 | v1.2 | 2026-10-11 | Added `withdraw_to`, `rate_schedule_set`, `milestone_schedule_set`, `stream_immutable` |
 | v1.3 | 2026-10-18 | Added token-contract `contract_version` event (emitted on `initialize`/`migrate`) and token `metadata_set` event (additive). No change to existing event topics or data |
+| v1.3 | 2026-10-25 | Added `exp_priv` (PROD-56), `strm_prop`, `strm_appr`, `appr_chg` (PROD-57), `rate_req`, `rate_acc`, `rate_rej` (PROD-58), `pause_rsn` (PROD-59) (additive) |
 | v1 | 2026-09-27 | Initial schema version |
 | v1.1 | 2026-10-01 | Added `contract_event_version` instance value (stamped on `initialize`/`migrate`), `evt_ver` and `mig_prog` events. No change to existing event topics or data |
 

@@ -12,6 +12,13 @@ Soroban and PayStream terms used throughout this repository.
 | **Claimable** | Tokens earned by the employee but not yet withdrawn: `min((now - last_withdraw_time) * rate_per_second, deposit - withdrawn)`, with time capped at the stop time. Query it with `claimable(stream_id)`. |
 | **Stop time** | An optional hard end timestamp (`stop_time`) after which the stream accrues nothing more. A value of `0` means the stream runs until the deposit is exhausted or it is cancelled. |
 | **Exhausted** | Terminal stream status reached when the full deposit has been paid out, or the stop time has passed and the remainder is settled (via `withdraw` or `settle_stream`). No further withdrawals are possible. |
+| **Cliff** | An optional timestamp (`cliff_time`) before which nothing accrues. Once the cliff passes, accrual starts from the cliff time rather than from the stream start, so the employee can withdraw nothing until then. |
+| **Linear vest** | A stream whose tokens unlock steadily over time at a constant rate (the default `Linear` type), as opposed to a milestone stream that unlocks in discrete steps. |
+| **Split beneficiary** | An extra recipient listed in a stream's `splits`, paid a fixed share of every withdrawal. Each split is a `(beneficiary, bps)` pair; the shares must total at most 10000 bps and any remainder goes to the employee. |
+| **Basis points (bps)** | A way of writing percentages in whole numbers: 1 bps = 0.01%, so 10000 bps = 100%. Used for split shares so they can be summed and compared exactly without decimals. |
+| **Auto-topup** | A standing instruction (`set_auto_topup`) that lets the contract pull tokens from the employer's approved allowance to refill the deposit whenever the remaining balance drops below a threshold, keeping a stream funded without manual `top_up` calls. |
+| **Receipt** | A transferable record of who owns a stream. Ownership is stored in the contract and moved with `transfer_receipt`, so a stream can be handed to another address without moving the underlying funds. |
+| **Timelock upgrade** | A contract upgrade that cannot happen instantly: an admin first proposes the new WASM hash (`propose_upgrade`), then must wait a fixed delay (`TIMELOCK_DELAY`, 48 h) before `execute_upgrade` will apply it, giving users time to react. |
 
 ## Stellar / Soroban terms
 

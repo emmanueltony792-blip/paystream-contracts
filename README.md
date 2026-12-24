@@ -24,6 +24,8 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 
 ## Why PayStream?
 
+- **Contributor workflow** - local pre-commit hook via `make setup-hooks` (CI remains source of truth) and stale-issue/PR hygiene automation.
+- **Deploy safety** - testnet/mainnet releases use GitHub Environment gates; testnet contract ID docs updates are opened as PRs.
 - **Real-time pay** — employees access earned wages any time, not just payday
 - **Trustless escrow** — funds locked on-chain; employer cannot claw back earned salary
 - **Transparent** — every stream, withdrawal, and cancellation is an immutable on-chain event

@@ -1,0 +1,35 @@
+name: Testnet Uptime Monitor
+
+on:
+  schedule:
+    # Every 15 minutes.
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testnet-uptime
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Synthetic testnet probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/raw/main/install.sh | bash -s -- --version 22.0.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run synthetic uptime check
+        env:
+          STREAM_ID: ${{ vars.TESTNET_STREAM_ID }}
+          NETWORK: testnet
+          ALERT_WEBHOOK_URL: ${{ secrets.OPS_ALERT_WEBHOOK_URL }}
+          ALERT_CHANNEL: ${{ vars.OPS_ALERT_CHANNEL || 'ops' }}
+        run: ./scripts/testnet-uptime-check.sh

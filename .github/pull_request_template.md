@@ -2,7 +2,25 @@
 
 <!-- What does this PR change and why? -->
 
+## Related Issue
+
 Closes #
+
+## Change Type
+
+- [ ] Contract
+- [ ] Tests
+- [ ] Docs
+- [ ] CI/DevOps
+- [ ] Other
+
+## How to Verify
+
+<!-- Commands run, expected result, or screenshots/logs for non-code changes. -->
+
+## Risk / Rollback
+
+<!-- What could break? How to revert safely? -->
 
 ## Checklist
 

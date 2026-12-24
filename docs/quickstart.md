@@ -166,6 +166,59 @@ Run `claimable` again — it restarts from near `0` and keeps growing.
 
 ---
 
+## Run the full local stack
+
+To run the whole stack locally — Soroban sandbox (local chain), Postgres, the
+indexer, and the API — with a single command:
+
+```bash
+make stack-up
+```
+
+This wraps `docker compose up` for the local stack defined in `docker-compose.yml`
+and starts the following services:
+
+| Service | Purpose | Default endpoint |
+| --- | --- | --- |
+| `soroban-sandbox` | Local Stellar/Soroban chain (RPC + Friendbot) | RPC: `http://localhost:8000/soroban/rpc` |
+| `postgres` | Indexer/API database | `postgres://localhost:5432` |
+| `indexer` | Watches the chain and indexes stream events | — |
+| `api` | REST API over indexed data | `http://localhost:3000` |
+
+Each service declares a Docker healthcheck, so `docker compose ps` reports
+`healthy` once it is ready. You can also check the API directly:
+
+```bash
+curl -fsS http://localhost:3000/healthz
+```
+
+Expected output:
+
+```
+{"status":"ok"}
+```
+
+The stack reads its configuration from the environment. At minimum set:
+
+| Variable | Purpose | Local example |
+| --- | --- | --- |
+| `NETWORK` | Network name used by the indexer/API | `local` |
+| `NETWORK_PASSPHRASE` | Stellar network passphrase | `Standalone Network ; February 2017` |
+| `RPC_URL` | Soroban RPC endpoint | `http://localhost:8000/soroban/rpc` |
+| `STREAM_CONTRACT_ID` | PayStream contract ID deployed on that network | ID printed when you deploy to the sandbox |
+
+The passphrase and contract ID are validated at startup (see
+[Switching networks](#switching-networks) below), so a mismatch fails fast with a
+clear error instead of silently indexing the wrong network.
+
+Tear the stack down (and remove volumes) with:
+
+```bash
+make stack-down
+```
+
+---
+
 ## Switching networks
 
 The quickstart above targets **testnet**, but the same stack (contracts, indexer,
