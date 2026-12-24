@@ -1,6 +1,6 @@
 .PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet deploy-mainnet setup setup-hooks create-stream
 .PHONY: build test integration-test fmt fmt-check lint deny clean deploy-local deploy-testnet deploy-mainnet setup setup-hooks stream-status
-.PHONY: indexer api migrate
+.PHONY: indexer api migrate stack-up stack-down stack-logs
 
 build:
 	stellar contract build
@@ -124,9 +124,14 @@ setup:
 
 setup-hooks:
 	@echo "Installing pre-commit hook..."
-	@cp scripts/pre-commit-hook.sh .git/hooks/pre-commit
-	@chmod +x .git/hooks/pre-commit
-	@echo "✓ Pre-commit hook installed successfully."
+	@if [ ! -d .git ]; then \
+		echo "✗ Not a git repository (no .git directory found)."; \
+		exit 1; \
+	fi
+	@chmod +x scripts/pre-commit-hook.sh
+	@mkdir -p .git/hooks
+	@ln -sf ../../scripts/pre-commit-hook.sh .git/hooks/pre-commit
+	@echo "✓ Pre-commit hook installed successfully (symlinked to scripts/pre-commit-hook.sh)."
 	@echo "The hook will run 'cargo fmt --check' and 'cargo clippy' before each commit."
 	@echo "To skip the hook, use: git commit --no-verify"
 
@@ -164,6 +169,30 @@ stream-status:
 		exit 1; \
 	fi
 	@./scripts/stream-status.sh "$(CONTRACT_ID)" "$(EMPLOYER)" "$(NETWORK)"
+
+# Start the full local stack (soroban-sandbox, postgres, indexer, api) in the background.
+# Usage: make stack-up
+stack-up:
+	@echo "Starting local stack (soroban-sandbox, postgres, indexer, api)..."
+	docker compose up -d --build
+	@echo ""
+	@echo "✓ Local stack is starting. Services:"
+	@echo "  Soroban RPC:  http://localhost:8000/soroban/rpc"
+	@echo "  API:          http://localhost:8080/v1"
+	@echo "  Health:       http://localhost:8080/healthz"
+	@echo "  Metrics:      http://localhost:8080/metrics"
+	@echo "  Postgres:     localhost:5432"
+	@echo ""
+	@echo "Check status with 'docker compose ps' or follow logs with 'make stack-logs'."
+	@echo "Stop the stack with 'make stack-down'."
+
+# Stop and remove the local stack containers.
+stack-down:
+	docker compose down
+
+# Follow logs from all local stack services.
+stack-logs:
+	docker compose logs -f
 
 # Verify the committed contract interface.json files match the built contracts.
 # Fails on drift; regenerate with `make check-interface-token` (or the stream

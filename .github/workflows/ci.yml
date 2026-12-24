@@ -247,6 +247,51 @@ jobs:
     uses: ./.github/workflows/dashboard-ci.yml
     secrets: inherit
 
+  gitleaks:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history so gitleaks can scan every commit in the range.
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        env:
+          GITLEAKS_VERSION: 8.28.3
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfL -o "$archive" "${base}/${archive}"
+          curl -sSfL -o "gitleaks_checksums.txt" "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${archive}\$" gitleaks_checksums.txt | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          ./gitleaks version
+
+          # --exit-code 1 makes any finding fail the job (and therefore CI).
+          # --redact keeps matched secrets out of the logs.
+          ./gitleaks detect --source . --verbose --redact --exit-code 1 --no-banner
+
+      - name: Summarize gitleaks failure
+        if: failure()
+        run: |
+          {
+            echo "### ❌ Secret scanning failed"
+            echo ""
+            echo "gitleaks reported potential secrets in the repository history."
+            echo "Rotate the exposed credential, remove it from history, and re-run CI."
+            echo ""
+            echo "Run the same check locally before pushing:"
+            echo ""
+            echo '```'
+            echo "scripts/install-git-hooks.sh   # enables the pre-push gitleaks hook"
+            echo '```'
+            echo ""
+            echo "See CONTRIBUTING.md for details."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::gitleaks detected potential secrets; see logs above and CONTRIBUTING.md"
+
   trivy-image-scan:
     name: Trivy Image Scan (runtime)
     runs-on: ubuntu-latest
@@ -282,7 +327,7 @@ jobs:
   scheduled-summary:
     name: Scheduled CI summary
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: [test, build-wasm, dashboard, trivy-image-scan]
+    needs: [test, build-wasm, dashboard, gitleaks, trivy-image-scan]
     runs-on: ubuntu-latest
     steps:
       - name: Report scheduled results
@@ -290,6 +335,7 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           WASM_RESULT: ${{ needs.build-wasm.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
+          GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
           TRIVY_RESULT: ${{ needs.trivy-image-scan.result }}
         run: |
           {
@@ -298,9 +344,10 @@ jobs:
             echo "- Toolchain matrix: $TEST_RESULT"
             echo "- WASM build: $WASM_RESULT"
             echo "- Dashboard: $DASHBOARD_RESULT"
+            echo "- Secret scanning (gitleaks): $GITLEAKS_RESULT"
             echo "- Trivy image scan: $TRIVY_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$TEST_RESULT" == "failure" || "$WASM_RESULT" == "failure" || "$DASHBOARD_RESULT" == "failure" || "$TRIVY_RESULT" == "failure" ]]; then
+          if [[ "$TEST_RESULT" == "failure" || "$WASM_RESULT" == "failure" || "$DASHBOARD_RESULT" == "failure" || "$GITLEAKS_RESULT" == "failure" || "$TRIVY_RESULT" == "failure" ]]; then
             echo "A scheduled CI job failed. Review the failed job logs above."
           else
             echo "Scheduled CI completed without blocking failures."
