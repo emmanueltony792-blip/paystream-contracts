@@ -10,15 +10,15 @@ mod types;
 mod test;
 
 use crate::storage::{
-    admin_nonce, allowance, balance_of, clear_pending_admin, clear_pending_upgrade,
-    consume_admin_nonce, extend_instance_ttl, get_admin, get_metadata, get_pending_admin,
-    get_pending_upgrade, has_admin, has_metadata, is_paused, max_supply, recipient_cap,
-    set_admin, set_allowance,
-    set_balance, set_max_supply as store_max_supply, set_paused, set_pending_admin,
-    set_pending_upgrade, set_recipient_cap as store_recipient_cap, set_total_supply,
-    store_metadata, total_supply, version as stored_version, set_version as store_version,
+    admin_nonce, allowance, allowance_spenders, balance_of, clear_pending_admin,
+    clear_pending_upgrade, consume_admin_nonce, extend_instance_ttl, get_admin, get_metadata,
+    get_pending_admin, get_pending_upgrade, has_admin, has_metadata, is_paused, max_supply,
+    recipient_cap, set_admin, set_allowance, set_balance, set_max_supply as store_max_supply,
+    set_paused, set_pending_admin, set_pending_upgrade,
+    set_recipient_cap as store_recipient_cap, set_total_supply, store_metadata, total_supply,
+    version as stored_version, set_version as store_version,
 };
-use crate::types::{PendingUpgrade, TokenMetadata};
+use crate::types::{AllowanceEntry, PendingUpgrade, TokenMetadata};
 use soroban_sdk::{
     contract, contractimpl, symbol_short, Address, BytesN, Env, MuxedAddress, String, Symbol, Vec,
 };
@@ -33,12 +33,26 @@ const ERR_NO_PENDING_UPGRADE: &str = "T003: no pending upgrade";
 const ERR_UPGRADE_TIMELOCK_ACTIVE: &str = "T004: upgrade timelock active";
 /// T006: mint_to_batch amount exceeds the configured per-recipient cap.
 const ERR_RECIPIENT_CAP_EXCEEDED: &str = "T006: amount exceeds per-recipient cap";
+/// TOK-24: spender allowance has expired.
+const ERR_ALLOWANCE_EXPIRED: &str = "allowance expired";
+/// TOK-24: spender allowance is insufficient.
+const ERR_ALLOWANCE_EXCEEDED: &str = "allowance exceeded";
+/// TOK-24: owner balance is insufficient.
+const ERR_INSUFFICIENT_BALANCE: &str = "insufficient balance";
+/// TOK-14/TOK-24: batch exceeds the maximum number of entries.
+const ERR_BATCH_TOO_LARGE: &str = "T003: batch too large";
+/// TOK-14: arithmetic overflow while applying a batch.
+const ERR_OVERFLOW: &str = "T001: overflow";
 
 /// TOK-18: current token contract version, stamped on `initialize` and `migrate`.
 pub const TOKEN_CONTRACT_VERSION: u32 = 1;
 
 /// Maximum number of recipients accepted by [`TokenContract::mint_to_batch`].
 pub const MAX_MINT_BATCH: u32 = 50;
+
+/// Maximum number of allowance entries returned by a single
+/// [`TokenContract::allowances`] page (TOK-28).
+pub const MAX_ALLOWANCE_PAGE: u32 = 50;
 
 // # Panic policy (SC-92)
 //
@@ -85,13 +99,11 @@ fn assert_admin_multisig(env: &Env, signers: &Vec<Address>) {
 }
 
 fn emit_mint(env: &Env, admin: &Address, to: &Address, amount: i128) {
-    env.events()
-        .publish((symbol_short!("mint"), admin.clone(), to.clone()), amount);
+    events::mint(env, admin, to, amount);
 }
 
 fn emit_burn(env: &Env, from: &Address, amount: i128) {
-    env.events()
-        .publish((symbol_short!("burn"), from.clone()), amount);
+    events::burn(env, from, amount);
 }
 
 #[contract]
@@ -120,6 +132,7 @@ impl TokenContract {
         set_balance(&env, &admin, initial_supply);
         set_total_supply(&env, initial_supply);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -243,12 +256,146 @@ impl TokenContract {
         Ok(())
     }
 
+    /// Increase the allowance granted by `owner` to `spender` by `delta` (TOK-27).
+    ///
+    /// Computes the new allowance relative to the current one (an expired
+    /// allowance is treated as zero), which avoids the lost-update race of
+    /// overwrite-style [`approve`](Self::approve).
+    ///
+    /// # Parameters
+    /// - `owner` — token owner (requires auth)
+    /// - `spender` — address being approved
+    /// - `delta` — amount to add to the current allowance (must be > 0)
+    /// - `expiration_ledger` — last ledger sequence at which the allowance is valid
+    ///
+    /// # Events
+    /// Emits the SEP-41 `approve` event with the resulting allowance.
+    ///
+    /// # Errors
+    /// - [`TokenError::InvalidAmount`] if `delta` ≤ 0
+    /// - [`TokenError::Overflow`] if the resulting allowance overflows `i128`
+    /// - [`TokenError::ExpirationInPast`] if the resulting allowance is non-zero
+    ///   and `expiration_ledger` is before the current ledger
+    /// - Panics if `owner` auth fails (see the panic policy above)
+    pub fn increase_allowance(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        delta: i128,
+        expiration_ledger: u32,
+    ) -> Result<(), TokenError> {
+        owner.require_auth();
+        extend_instance_ttl(&env);
+        if delta <= 0 {
+            return Err(TokenError::InvalidAmount);
+        }
+        let current = active_allowance(&env, &owner, &spender);
+        let new_amount = current
+            .checked_add(delta)
+            .ok_or(TokenError::Overflow)?;
+        if new_amount != 0 && expiration_ledger < env.ledger().sequence() {
+            return Err(TokenError::ExpirationInPast);
+        }
+        set_allowance(&env, &owner, &spender, new_amount, expiration_ledger);
+        events::approve(&env, &owner, &spender, new_amount, expiration_ledger);
+        Ok(())
+    }
+
+    /// Decrease the allowance granted by `owner` to `spender` by `delta` (TOK-27).
+    ///
+    /// Computes the new allowance relative to the current one (an expired
+    /// allowance is treated as zero). Decreasing below zero is rejected.
+    ///
+    /// # Parameters
+    /// - `owner` — token owner (requires auth)
+    /// - `spender` — address whose allowance is reduced
+    /// - `delta` — amount to subtract from the current allowance (must be > 0)
+    /// - `expiration_ledger` — last ledger sequence at which the allowance is valid
+    ///
+    /// # Events
+    /// Emits the SEP-41 `approve` event with the resulting allowance.
+    ///
+    /// # Errors
+    /// - [`TokenError::InvalidAmount`] if `delta` ≤ 0
+    /// - [`TokenError::Overflow`] if `delta` exceeds the current allowance
+    /// - [`TokenError::ExpirationInPast`] if the resulting allowance is non-zero
+    ///   and `expiration_ledger` is before the current ledger
+    /// - Panics if `owner` auth fails (see the panic policy above)
+    pub fn decrease_allowance(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        delta: i128,
+        expiration_ledger: u32,
+    ) -> Result<(), TokenError> {
+        owner.require_auth();
+        extend_instance_ttl(&env);
+        if delta <= 0 {
+            return Err(TokenError::InvalidAmount);
+        }
+        let current = active_allowance(&env, &owner, &spender);
+        let new_amount = current
+            .checked_sub(delta)
+            .ok_or(TokenError::Overflow)?;
+        if new_amount != 0 && expiration_ledger < env.ledger().sequence() {
+            return Err(TokenError::ExpirationInPast);
+        }
+        set_allowance(&env, &owner, &spender, new_amount, expiration_ledger);
+        events::approve(&env, &owner, &spender, new_amount, expiration_ledger);
+        Ok(())
+    }
+
     /// Return the allowance granted by `owner` to `spender` (SEP-41).
     ///
     /// # Returns
     /// Remaining allowance; 0 if none exists or it has expired.
     pub fn allowance(env: Env, owner: Address, spender: Address) -> i128 {
         allowance(&env, &owner, &spender).0
+    }
+
+    /// List active allowances granted by `owner` (TOK-28).
+    ///
+    /// Read-only. Returns up to `limit` (capped at [`MAX_ALLOWANCE_PAGE`])
+    /// `(spender, amount, expiration_ledger)` entries starting at index
+    /// `start`. Expired allowances and zero-amount allowances are filtered out.
+    ///
+    /// # Parameters
+    /// - `owner` — token owner to enumerate
+    /// - `start` — zero-based index into the owner's spender index
+    /// - `limit` — maximum number of entries to return
+    pub fn allowances(
+        env: Env,
+        owner: Address,
+        start: u32,
+        limit: u32,
+    ) -> Vec<AllowanceEntry> {
+        let now = env.ledger().sequence();
+        let mut out = Vec::new(&env);
+        if limit == 0 {
+            return out;
+        }
+        let page = if limit > MAX_ALLOWANCE_PAGE {
+            MAX_ALLOWANCE_PAGE
+        } else {
+            limit
+        };
+        let spenders = allowance_spenders(&env, &owner);
+        let mut idx = start;
+        let mut taken: u32 = 0;
+        while idx < spenders.len() && taken < page {
+            let spender = spenders.get(idx).unwrap();
+            let (amount, expiration_ledger) = allowance(&env, &owner, &spender);
+            if amount > 0 && expiration_ledger >= now {
+                out.push_back(AllowanceEntry {
+                    spender,
+                    amount,
+                    expiration_ledger,
+                });
+                taken += 1;
+            }
+            idx += 1;
+        }
+        out
     }
 
     /// Return name, symbol and decimals in a single call (TOK-32).
@@ -302,7 +449,13 @@ impl TokenContract {
         admin.require_auth();
         assert_eq!(get_admin(&env), admin, "not admin");
         assert!(!has_metadata(&env), "metadata already set");
-        store_metadata(&env, &TokenMetadata { decimal, name, symbol });
+        let meta = TokenMetadata {
+            decimal,
+            name,
+            symbol,
+        };
+        store_metadata(&env, &meta);
+        events::metadata_set(&env, &meta);
     }
 
     /// Transfer `amount` tokens from `from` to `to` using `spender`'s allowance.
@@ -345,22 +498,37 @@ impl TokenContract {
         Ok(())
     }
 
-    /// Return the max supply cap (TOK-15); 0 means uncapped.
+    /// Return the max supply cap (TOK-21); 0 means uncapped.
+    ///
+    /// Read-only query so clients can display the configured cap.
+    pub fn max_supply(env: Env) -> i128 {
+        max_supply(&env)
+    }
+
+    /// Alias of [`max_supply`] (TOK-15).
     pub fn get_max_supply(env: Env) -> i128 {
         max_supply(&env)
     }
 
-    /// Admin sets (or clears, with `0`) the max supply cap (TOK-15).
+    /// Admin sets (or clears, with `0`) the max supply cap (TOK-15, TOK-22).
+    ///
+    /// The cap may not be lowered below the current total supply. Passing `0`
+    /// clears the cap (uncapped).
     ///
     /// # Errors
     /// - Panics if `admin` auth fails or does not match stored admin
     /// - Panics if `nonce` does not match the stored admin nonce
     /// - Panics if `cap` is negative
+    /// - Panics if `cap` is non-zero and below the current `total_supply`
     pub fn set_max_supply(env: Env, admin: Address, nonce: u64, cap: i128) {
         admin.require_auth();
         assert_eq!(get_admin(&env), admin, "not admin");
         consume_admin_nonce(&env, nonce);
         assert!(cap >= 0, "cap must be non-negative");
+        assert!(
+            cap == 0 || cap >= total_supply(&env),
+            "cap below current total supply"
+        );
         store_max_supply(&env, cap);
     }
 
@@ -633,6 +801,7 @@ impl TokenContract {
         assert_admin_multisig(&env, &Vec::new(&env));
         consume_admin_nonce(&env, nonce);
         store_version(&env, TOKEN_CONTRACT_VERSION);
+        events::contract_version(&env, TOKEN_CONTRACT_VERSION);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -827,6 +996,61 @@ impl TokenContract {
         set_total_supply(&env, total_supply(&env) - amount);
         emit_burn(&env, &from, amount);
         Ok(())
+    }
+
+    /// Burn tokens from multiple owners using `spender`'s allowances (TOK-24).
+    ///
+    /// A single admin nonce is consumed for the whole batch. The batch is
+    /// all-or-nothing: if any entry has an expired or insufficient allowance,
+    /// an insufficient balance, or a non-positive amount, the whole call
+    /// reverts.
+    ///
+    /// # Parameters
+    /// - `spender` — address with allowances for each `from` (requires auth)
+    /// - `nonce` — current admin nonce; consumed once for the batch
+    /// - `entries` — `(from, amount)` pairs; each amount must be > 0
+    ///
+    /// # Errors
+    /// - Panics if `spender` auth fails (see the panic policy above)
+    /// - Panics if `nonce` does not match the stored admin nonce
+    /// - T003 if `entries` has more than [`MAX_MINT_BATCH`] entries
+    /// - Panics if any amount ≤ 0
+    /// - Panics if any allowance is expired or insufficient
+    /// - Panics if any `from` has insufficient balance
+    pub fn burn_from_batch(env: Env, spender: Address, nonce: u64, entries: Vec<(Address, i128)>) {
+        spender.require_auth();
+        ensure_not_paused(&env).expect("token is paused");
+        assert!(entries.len() <= MAX_MINT_BATCH, "{}", ERR_BATCH_TOO_LARGE);
+        consume_admin_nonce(&env, nonce);
+        let mut supply = total_supply(&env);
+        for (from, amount) in entries.iter() {
+            assert!(amount > 0, "amount must be positive");
+            let (allowed, expiration_ledger) = allowance(&env, &from, &spender);
+            assert!(
+                env.ledger().sequence() <= expiration_ledger,
+                "{}",
+                ERR_ALLOWANCE_EXPIRED
+            );
+            assert!(allowed >= amount, "{}", ERR_ALLOWANCE_EXCEEDED);
+            let bal = balance_of(&env, &from);
+            assert!(bal >= amount, "{}", ERR_INSUFFICIENT_BALANCE);
+            set_allowance(&env, &from, &spender, allowed - amount, expiration_ledger);
+            set_balance(&env, &from, bal - amount);
+            supply -= amount;
+            emit_burn(&env, &from, amount);
+        }
+        set_total_supply(&env, supply);
+    }
+}
+
+/// Return the current allowance for `(owner, spender)`, treating an expired
+/// entry as zero (TOK-27).
+fn active_allowance(env: &Env, owner: &Address, spender: &Address) -> i128 {
+    let (amount, expiration_ledger) = allowance(env, owner, spender);
+    if env.ledger().sequence() > expiration_ledger {
+        0
+    } else {
+        amount
     }
 }
 

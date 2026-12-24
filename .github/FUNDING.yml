@@ -1,0 +1,6 @@
+# GitHub funding/sponsorship configuration.
+# Bounty claims and payout process: docs/bounties.md
+# Contribution workflow: docs/bounty-workflow.md
+
+custom:
+  - https://github.com/veracindarella/paystream-contracts/blob/main/docs/bounties.md

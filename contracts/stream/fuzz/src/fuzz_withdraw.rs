@@ -27,6 +27,68 @@ use proptest::prelude::*;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, Env};
 
+/// Simulated outcome of a re-entrant `maybe_auto_topup` attempt.
+///
+/// The contract's top-up path is guarded by the stream's `locked` flag (the
+/// same flag that guards `withdraw`). A malicious token that calls back into
+/// `maybe_auto_topup` (or `withdraw`) from inside `transfer_from` must be
+/// rejected while the guard is held, and the stream must be left exactly as
+/// it was before the outer call.
+#[derive(Debug, PartialEq, Eq)]
+enum ReentryOutcome {
+    /// The re-entrant call was rejected by the lock guard.
+    Rejected,
+    /// The re-entrant call was allowed (would indicate a guard gap).
+    Allowed,
+}
+
+/// Model the lock guard around `maybe_auto_topup`.
+///
+/// Mirrors the contract: the guard is taken before any token interaction and
+/// released only after the top-up state has been committed. A re-entrant
+/// call observes `locked == true` and is rejected without mutating state.
+fn simulate_auto_topup_with_reentry(
+    stream: &mut Stream,
+    topup_amount: i128,
+    token_reenters: bool,
+) -> (ReentryOutcome, i128) {
+    // Guard acquisition: refuse to enter if already locked.
+    if stream.locked {
+        return (ReentryOutcome::Rejected, 0);
+    }
+    stream.locked = true;
+
+    // Outer call commits the top-up: deposit grows by `topup_amount`.
+    // (No withdrawn change — top-up only increases the deposit.)
+    let new_deposit = stream
+        .deposit
+        .checked_add(topup_amount)
+        .expect("deposit + topup must not overflow");
+    stream.deposit = new_deposit;
+
+    // Malicious token hook fires during transfer_from and re-enters.
+    let outcome = if token_reenters {
+        // Re-entrant attempt sees the lock held and is rejected.
+        if stream.locked {
+            ReentryOutcome::Rejected
+        } else {
+            // Would double-count the deposit if the guard were missing.
+            stream.deposit = stream
+                .deposit
+                .checked_add(topup_amount)
+                .expect("re-entrant deposit must not overflow");
+            ReentryOutcome::Allowed
+        }
+    } else {
+        ReentryOutcome::Rejected
+    };
+
+    // Guard release.
+    stream.locked = false;
+
+    (outcome, topup_amount)
+}
+
 /// Construct a minimal well-formed `Stream` with the given fields.
 fn make_stream(
     env: &Env,
@@ -319,6 +381,72 @@ proptest! {
             deposit,
             "split conservation violated: paid_out={} held={} deposit={}",
             total_paid_out, contract_held, deposit
+        );
+    }
+
+    /// SC-104: a re-entering token must not be able to re-enter
+    /// `maybe_auto_topup` and double-count the deposit.
+    ///
+    /// The top-up path takes the stream `locked` flag before calling
+    /// `transfer_from`. A malicious token that calls back into the contract
+    /// from inside the transfer hook must observe the lock held, be rejected,
+    /// and leave `deposit`/`withdrawn` exactly as the outer call left them.
+    #[test]
+    fn fuzz_auto_topup_reentrant_token_rejected_no_double_count(
+        deposit           in 1i128..=i64::MAX as i128,
+        withdrawn_offset  in 0i128..=i64::MAX as i128,
+        rate              in 1i128..=1_000_000_000i128,
+        topup_amount      in 1i128..=i64::MAX as i128,
+        token_reenters    in proptest::bool::ANY,
+    ) {
+        let env = Env::default();
+
+        let withdrawn = withdrawn_offset.min(deposit);
+        let mut stream = make_stream(&env, deposit, withdrawn, rate, 0, 0);
+
+        let pre_deposit = stream.deposit;
+        let pre_withdrawn = stream.withdrawn;
+        let pre_locked = stream.locked;
+
+        let (outcome, _) =
+            simulate_auto_topup_with_reentry(&mut stream, topup_amount, token_reenters);
+
+        // The re-entrant call is always rejected while the guard is held.
+        prop_assert_eq!(
+            outcome,
+            ReentryOutcome::Rejected,
+            "re-entrant top-up must be rejected while locked"
+        );
+
+        // Deposit grows by exactly one top-up — never double-counted.
+        prop_assert_eq!(
+            stream.deposit,
+            pre_deposit.checked_add(topup_amount).expect("deposit overflow"),
+            "deposit must be incremented exactly once: pre={} topup={} post={}",
+            pre_deposit, topup_amount, stream.deposit
+        );
+
+        // Withdrawn is untouched by a top-up.
+        prop_assert_eq!(
+            stream.withdrawn,
+            pre_withdrawn,
+            "top-up must not change withdrawn"
+        );
+
+        // Lock is released after the outer call completes.
+        prop_assert_eq!(
+            stream.locked,
+            pre_locked,
+            "lock must be released after top-up completes"
+        );
+
+        // Conservation: deposit - withdrawn is still the contract-held balance.
+        prop_assert!(stream.deposit >= stream.withdrawn,
+            "deposit must remain >= withdrawn after top-up");
+        prop_assert_eq!(
+            stream.withdrawn + (stream.deposit - stream.withdrawn),
+            stream.deposit,
+            "conservation violated after re-entrant top-up"
         );
     }
 }

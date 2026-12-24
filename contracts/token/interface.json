@@ -1,0 +1,306 @@
+{
+  "name": "token",
+  "version": "0.1.0",
+  "description": "Token contract interface specification",
+  "contract": {
+    "name": "token",
+    "wasm": "target/wasm32-unknown-unknown/release/token.wasm"
+  },
+  "functions": [
+    {
+      "name": "initialize",
+      "inputs": [
+        {
+          "name": "admin",
+          "type": "address"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "symbol",
+          "type": "string"
+        },
+        {
+          "name": "decimals",
+          "type": "u32"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "name",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "symbol",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "decimals",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "total_supply",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "i128"
+        }
+      ]
+    },
+    {
+      "name": "balance",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "type": "i128"
+        }
+      ]
+    },
+    {
+      "name": "allowance",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "spender",
+          "type": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "type": "i128"
+        }
+      ]
+    },
+    {
+      "name": "transfer",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "transfer_from",
+      "inputs": [
+        {
+          "name": "spender",
+          "type": "address"
+        },
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "approve",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "spender",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        },
+        {
+          "name": "expiration_ledger",
+          "type": "u32"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "burn",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "burn_from",
+      "inputs": [
+        {
+          "name": "spender",
+          "type": "address"
+        },
+        {
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "mint",
+      "inputs": [
+        {
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "set_admin",
+      "inputs": [
+        {
+          "name": "new_admin",
+          "type": "address"
+        }
+      ],
+      "outputs": []
+    },
+    {
+      "name": "admin",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "address"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "transfer",
+      "topics": [
+        "from",
+        "to"
+      ],
+      "data": [
+        "amount"
+      ]
+    },
+    {
+      "name": "approve",
+      "topics": [
+        "from",
+        "spender"
+      ],
+      "data": [
+        "amount",
+        "expiration_ledger"
+      ]
+    },
+    {
+      "name": "burn",
+      "topics": [
+        "from"
+      ],
+      "data": [
+        "amount"
+      ]
+    },
+    {
+      "name": "mint",
+      "topics": [
+        "to"
+      ],
+      "data": [
+        "amount"
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 1,
+      "name": "AlreadyInitialized",
+      "message": "Contract has already been initialized"
+    },
+    {
+      "code": 2,
+      "name": "NotInitialized",
+      "message": "Contract has not been initialized"
+    },
+    {
+      "code": 3,
+      "name": "Unauthorized",
+      "message": "Caller is not authorized to perform this action"
+    },
+    {
+      "code": 4,
+      "name": "InsufficientBalance",
+      "message": "Insufficient balance for transfer or burn"
+    },
+    {
+      "code": 5,
+      "name": "InsufficientAllowance",
+      "message": "Insufficient allowance for transfer_from or burn_from"
+    },
+    {
+      "code": 6,
+      "name": "InvalidAmount",
+      "message": "Amount must be non-negative"
+    },
+    {
+      "code": 7,
+      "name": "InvalidExpiration",
+      "message": "Expiration ledger must be in the future"
+    }
+  ]
+}

@@ -38,6 +38,8 @@ every 7 days until it is deployed, so a late fix is never silent.
 
 ## Responsible Disclosure Rewards
 
+The full bug-bounty scope (in-scope contracts and versions, out-of-scope items), reward tiers, rules and payout process are published in **[docs/bug-bounty.md](docs/bug-bounty.md)**. The summary below is kept consistent with it.
+
 We pay for responsible disclosure. The reward tier is set by the severity of the report,
 using the same severity scale as the [response SLA](#response-sla) above.
 
@@ -83,6 +85,8 @@ in the release notes at the time of public disclosure. We ask reporters not to d
 until the coordinated disclosure date.
 
 ## Scope of the Programme
+
+Detailed scope: [docs/bug-bounty.md](docs/bug-bounty.md#scope).
 
 The [Responsible Disclosure Rewards](#responsible-disclosure-rewards) programme applies to:
 

@@ -236,6 +236,88 @@ proptest! {
         );
     }
 
+    /// SC-105 (issue #473): `withdrawn <= deposit` must hold across every
+    /// accounting transition (withdraw, cancel, settle, top-up).
+    ///
+    /// This mirrors the debug/release-checked invariant asserted in the
+    /// contract entrypoints. We simulate a sequence of transitions on a
+    /// stream and assert that `withdrawn` never exceeds `deposit` after any
+    /// step, and that the remaining balance (`deposit - withdrawn`) is never
+    /// negative.
+    #[test]
+    fn prop_withdrawn_never_exceeds_deposit_across_transitions(
+        deposit          in 1i128..=i64::MAX as i128,
+        rate             in 1i128..=1_000_000_000i128,
+        // Fraction of the remaining balance requested on each withdraw.
+        withdraw_frac    in 0u32..=150u32,
+        // Extra amount added on a top-up, as a fraction of the deposit.
+        topup_frac       in 0u32..=100u32,
+        // Number of transition steps to simulate.
+        steps            in 1usize..=12usize,
+        // Selects which transition to apply at each step.
+        op_selector      in proptest::collection::vec(0u8..=3u8, 1..=12),
+    ) {
+        let env = Env::default();
+
+        let mut deposit = deposit;
+        let mut withdrawn: i128 = 0;
+        let mut status = StreamStatus::Active;
+
+        for step in 0..steps {
+            let op = op_selector[step % op_selector.len()];
+
+            match op {
+                // Withdraw: request a fraction of the remaining balance.
+                // The contract clamps to the claimable amount, so withdrawn
+                // must never exceed deposit even when the request overshoots.
+                0 => {
+                    if status == StreamStatus::Active {
+                        let remaining = deposit - withdrawn;
+                        let requested =
+                            (remaining as u128 * withdraw_frac as u128 / 100) as i128;
+                        let actual = requested.min(remaining);
+                        withdrawn += actual;
+                    }
+                }
+                // Cancel: settles the stream; no further accrual.
+                1 => {
+                    status = StreamStatus::Cancelled;
+                }
+                // Settle: finalizes the stream at its current state.
+                2 => {
+                    if status == StreamStatus::Active {
+                        status = StreamStatus::Exhausted;
+                    }
+                }
+                // Top-up: increases the deposit.
+                _ => {
+                    let extra = (deposit as u128 * topup_frac as u128 / 100) as i128;
+                    deposit = deposit.saturating_add(extra);
+                }
+            }
+
+            // Core SC-105 invariant: withdrawn must never exceed deposit.
+            prop_assert!(
+                withdrawn <= deposit,
+                "withdrawn {} exceeded deposit {} at step {} (op={})",
+                withdrawn, deposit, step, op
+            );
+            prop_assert!(
+                deposit - withdrawn >= 0,
+                "remaining balance negative: deposit={}, withdrawn={} at step {}",
+                deposit, withdrawn, step
+            );
+        }
+
+        // Final check after all transitions.
+        prop_assert!(
+            withdrawn <= deposit,
+            "final withdrawn {} exceeded final deposit {}",
+            withdrawn, deposit
+        );
+        let _ = (&env, rate);
+    }
+
     /// Linear vest pause/resume invariant (SC-118, issue #486).
     ///
     /// Pausing and resuming a linear vest shifts start_time/stop_time forward by

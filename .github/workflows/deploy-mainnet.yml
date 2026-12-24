@@ -1,0 +1,173 @@
+name: Deploy Mainnet
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to deploy (e.g. v1.2.3)'
+        required: true
+        type: string
+      expected_wasm_hash:
+        description: 'Expected SHA-256 hash of the built WASM artifact'
+        required: true
+        type: string
+      confirm_mainnet:
+        description: 'Type "DEPLOY-MAINNET" to confirm this is a production deployment'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-mainnet
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Pre-flight checks
+    runs-on: ubuntu-latest
+    environment: mainnet
+    steps:
+      - name: Confirm mainnet deployment
+        run: |
+          if [ "${{ inputs.confirm_mainnet }}" != "DEPLOY-MAINNET" ]; then
+            echo "::error::Confirmation input must be exactly 'DEPLOY-MAINNET'."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
+          fetch-depth: 0
+
+      - name: Verify deploy/mainnet.env exists
+        run: |
+          if [ ! -f deploy/mainnet.env ]; then
+            echo "::error::deploy/mainnet.env is missing. Mainnet deployment aborted."
+            exit 1
+          fi
+          echo "deploy/mainnet.env present."
+
+      - name: Verify admin is a multi-sig account
+        env:
+          MAINNET_ADMIN_ADDRESS: ${{ secrets.MAINNET_ADMIN_ADDRESS }}
+          STELLAR_NETWORK: mainnet
+        run: |
+          if [ -z "${MAINNET_ADMIN_ADDRESS}" ]; then
+            echo "::error::MAINNET_ADMIN_ADDRESS secret is not set."
+            exit 1
+          fi
+          echo "Checking multi-sig configuration for admin account..."
+          if [ -x scripts/verify-multisig.sh ]; then
+            bash scripts/verify-multisig.sh "${MAINNET_ADMIN_ADDRESS}"
+          else
+            echo "::error::scripts/verify-multisig.sh not found; cannot confirm multi-sig admin."
+            exit 1
+          fi
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build WASM artifact
+        run: |
+          cargo build --release --target wasm32-unknown-unknown
+          mkdir -p artifacts
+          cp target/wasm32-unknown-unknown/release/*.wasm artifacts/ 2>/dev/null || true
+          ls -la artifacts
+
+      - name: Verify WASM SHA-256 hash
+        run: |
+          shopt -s nullglob
+          files=(artifacts/*.wasm)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No WASM artifacts found to verify."
+            exit 1
+          fi
+          expected="${{ inputs.expected_wasm_hash }}"
+          mismatch=0
+          for f in "${files[@]}"; do
+            actual=$(sha256sum "$f" | awk '{print $1}')
+            echo "Artifact: $f"
+            echo "  expected: $expected"
+            echo "  actual:   $actual"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::WASM hash mismatch for $f"
+              mismatch=1
+            fi
+          done
+          if [ "$mismatch" -ne 0 ]; then
+            exit 1
+          fi
+          echo "WASM hash verification passed."
+
+      - name: Upload verified WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mainnet-wasm
+          path: artifacts/*.wasm
+          retention-days: 7
+
+  deploy:
+    name: Deploy to mainnet
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: mainnet
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
+          fetch-depth: 0
+
+      - name: Download verified WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mainnet-wasm
+          path: artifacts
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Deploy to mainnet
+        env:
+          STELLAR_NETWORK: mainnet
+          MAINNET_ADMIN_ADDRESS: ${{ secrets.MAINNET_ADMIN_ADDRESS }}
+          MAINNET_ADMIN_SECRET: ${{ secrets.MAINNET_ADMIN_SECRET }}
+        run: |
+          if [ -f Makefile ] && grep -q '^deploy-mainnet:' Makefile; then
+            make deploy-mainnet
+          else
+            echo "::error::No deploy-mainnet target found in Makefile."
+            exit 1
+          fi
+
+      - name: Post-deploy verification (verify-deploy)
+        env:
+          STELLAR_NETWORK: mainnet
+          MAINNET_ADMIN_ADDRESS: ${{ secrets.MAINNET_ADMIN_ADDRESS }}
+        run: |
+          if [ -f Makefile ] && grep -q '^verify-deploy:' Makefile; then
+            make verify-deploy
+          else
+            echo "::error::No verify-deploy target found in Makefile; post-deploy verification cannot be enforced."
+            exit 1
+          fi
+
+      - name: Publish deployment summary
+        if: always()
+        run: |
+          {
+            echo "## Mainnet Deployment Summary"
+            echo ""
+            echo "- **Release tag:** ${{ inputs.release_tag }}"
+            echo "- **Expected WASM hash:** \`${{ inputs.expected_wasm_hash }}\`"
+            echo "- **Job status:** ${{ job.status }}"
+            echo "- **Triggered by:** ${{ github.actor }}"
+            echo "- **Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } >> "$GITHUB_STEP_SUMMARY"

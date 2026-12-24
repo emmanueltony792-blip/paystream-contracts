@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::types::{PendingUpgrade, TokenDataKey, TokenMetadata};
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{Address, Env, Vec};
 
 /// TOK-16: extend TTL when remaining TTL drops below ~1 year.
 pub const TTL_THRESHOLD: u32 = 6_307_200;
@@ -73,6 +73,93 @@ pub fn set_allowance(
         .temporary()
         .set(&key, &(amount, expiration_ledger));
     extend_allowance_ttl(env, &key, expiration_ledger);
+
+    // TOK-28: keep the per-owner spender index in sync with stored allowances.
+    let is_live = amount != 0 && env.ledger().sequence() <= expiration_ledger;
+    if is_live {
+        index_add_spender(env, owner, spender);
+    } else {
+        index_remove_spender(env, owner, spender);
+    }
+}
+
+/// TOK-28: returns the spender index for `owner`, if any.
+fn spender_index(env: &Env, owner: &Address) -> Vec<Address> {
+    let key = TokenDataKey::AllowanceSpenders(owner.clone());
+    env.storage().temporary().get(&key).unwrap_or(Vec::new(env))
+}
+
+fn store_spender_index(env: &Env, owner: &Address, spenders: &Vec<Address>) {
+    let key = TokenDataKey::AllowanceSpenders(owner.clone());
+    if spenders.is_empty() {
+        env.storage().temporary().remove(&key);
+        return;
+    }
+    env.storage().temporary().set(&key, spenders);
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn index_add_spender(env: &Env, owner: &Address, spender: &Address) {
+    let mut spenders = spender_index(env, owner);
+    if !spenders.contains(spender) {
+        spenders.push_back(spender.clone());
+        store_spender_index(env, owner, &spenders);
+    }
+}
+
+fn index_remove_spender(env: &Env, owner: &Address, spender: &Address) {
+    let spenders = spender_index(env, owner);
+    if !spenders.contains(spender) {
+        return;
+    }
+    let mut filtered = Vec::new(env);
+    for existing in spenders.iter() {
+        if existing != *spender {
+            filtered.push_back(existing);
+        }
+    }
+    store_spender_index(env, owner, &filtered);
+}
+
+/// TOK-28: read-only, bounded enumeration of live allowances for `owner`.
+///
+/// Returns up to `limit` `(spender, amount, expiration_ledger)` entries,
+/// starting at `offset` in the owner's spender index. Entries that are
+/// expired (`expiration_ledger < current ledger sequence`) or revoked
+/// (amount == 0) are skipped and pruned from the index.
+pub fn allowance_entries(
+    env: &Env,
+    owner: &Address,
+    offset: u32,
+    limit: u32,
+) -> Vec<(Address, i128, u32)> {
+    let mut result = Vec::new(env);
+    if limit == 0 {
+        return result;
+    }
+    let spenders = spender_index(env, owner);
+    let current = env.ledger().sequence();
+    let mut live = Vec::new(env);
+    let mut index: u32 = 0;
+    for spender in spenders.iter() {
+        let key = TokenDataKey::Allowance(owner.clone(), spender.clone());
+        let (amount, expiration_ledger): (i128, u32) =
+            env.storage().temporary().get(&key).unwrap_or((0, 0));
+        let is_live = amount != 0 && current <= expiration_ledger;
+        if is_live {
+            live.push_back(spender.clone());
+            if index >= offset && result.len() < limit {
+                result.push_back((spender, amount, expiration_ledger));
+            }
+            index = index.saturating_add(1);
+        }
+    }
+    if live.len() != spenders.len() {
+        store_spender_index(env, owner, &live);
+    }
+    result
 }
 
 pub fn total_supply(env: &Env) -> i128 {
@@ -144,7 +231,7 @@ pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&TokenDataKey::Paused, &paused);
 }
 
-/// TOK-15: 0 means uncapped.
+/// TOK-15/TOK-21: 0 means uncapped.
 pub fn max_supply(env: &Env) -> i128 {
     env.storage()
         .instance()
@@ -152,8 +239,35 @@ pub fn max_supply(env: &Env) -> i128 {
         .unwrap_or(0)
 }
 
+/// TOK-22: persist the cap; 0 means uncapped.
 pub fn set_max_supply(env: &Env, cap: i128) {
     env.storage().instance().set(&TokenDataKey::MaxSupply, &cap);
+}
+
+/// TOK-24: read the live allowance for `(owner, spender)` and, if `amount` is
+/// covered, decrement it in place. Returns `false` when the allowance is
+/// missing, expired, or insufficient. Expiry semantics match `allowance`.
+pub fn try_consume_allowance(
+    env: &Env,
+    owner: &Address,
+    spender: &Address,
+    amount: i128,
+) -> bool {
+    let key = TokenDataKey::Allowance(owner.clone(), spender.clone());
+    let (current, expiration_ledger): (i128, u32) =
+        env.storage().temporary().get(&key).unwrap_or((0, 0));
+    if env.ledger().sequence() > expiration_ledger {
+        return false;
+    }
+    if amount < 0 || current < amount {
+        return false;
+    }
+    let remaining = current - amount;
+    env.storage()
+        .temporary()
+        .set(&key, &(remaining, expiration_ledger));
+    extend_allowance_ttl(env, &key, expiration_ledger);
+    true
 }
 
 /// TOK-32: write-once SEP-41 metadata.

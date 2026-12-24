@@ -79,6 +79,8 @@ flowchart LR
 | Persistent | Extended on read/write from `TTL_THRESHOLD` (`6_307_200` ledgers, ~1y) to `TTL_EXTEND_TO` (`12_614_400` ledgers, ~2y). `StreamEndedAt` is never extended. | Each entry pays rent for its own footprint; entries left untouched past their TTL are archived and must be restored (paying rent again) before on-chain reads succeed. |
 | Temporary | Lives for 2 ledgers, then is dropped automatically. | Cheapest class; rent is negligible and no restore is possible — entries simply vanish and are recreated on demand. |
 
+> **Why and when streams move to temporary storage:** see [ADR-008: archive / TTL strategy](adr/ADR-008-archive-ttl-strategy.md) (30-day wait, rent vs. TTL tradeoffs, early-archival and data-loss risks).
+
 > **Keep this diagram in sync.** Any PR that adds, removes, or changes a `DataKey` variant in
 > `contracts/stream/src/types.rs` must update this diagram (and the table below) in the same PR.
 

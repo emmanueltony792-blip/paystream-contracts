@@ -23,18 +23,26 @@ deploy/mainnet.env
 # Test snapshots
 **/__snapshots__/
 *.snap
+**/test_snapshots/
 
 # Node / Next.js
 examples/dashboard/node_modules/
 examples/dashboard/.next/
 examples/dashboard/out/
 examples/dashboard/.turbo/
+examples/dashboard/.env*.local
 
 # Coverage / mutation outputs
 coverage/
 mutants.out/
 mutants.out.old/
+lcov.info
+tarpaulin-report.html
 
 # Playwright
 examples/dashboard/test-results/
 examples/dashboard/playwright-report/
+
+# Fuzz artifacts
+**/fuzz/artifacts/
+**/fuzz/corpus/

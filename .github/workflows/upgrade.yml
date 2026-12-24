@@ -1,0 +1,429 @@
+name: Contract Upgrade
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'contracts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/upgrade.yml'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Upgrade action to perform'
+        required: true
+        type: choice
+        default: 'propose'
+        options:
+          - propose
+          - verify
+          - execute
+      network:
+        description: 'Target network (testnet or mainnet)'
+        required: true
+        type: choice
+        default: 'testnet'
+        options:
+          - testnet
+          - mainnet
+      contract_id:
+        description: 'Contract ID to upgrade'
+        required: false
+        type: string
+        default: ''
+      wasm_path:
+        description: 'Path to the release WASM artifact (defaults to built artifact)'
+        required: false
+        type: string
+        default: ''
+      timelock_seconds:
+        description: 'Minimum timelock duration in seconds (used by execute enforcement)'
+        required: false
+        type: string
+        default: '86400'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-${{ github.ref }}-${{ github.event.inputs.network || 'ci' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  WASM_TARGET: wasm32-unknown-unknown
+  RELEASE_WASM_DIR: target/wasm32-unknown-unknown/release
+  AUDIT_LOG_FILE: upgrade-audit.log
+
+jobs:
+  build:
+    name: Build and hash release WASM
+    runs-on: ubuntu-latest
+    outputs:
+      wasm_name: ${{ steps.hash.outputs.wasm_name }}
+      wasm_sha256: ${{ steps.hash.outputs.wasm_sha256 }}
+      wasm_path: ${{ steps.hash.outputs.wasm_path }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-wasm-
+
+      - name: Build release WASM
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${WASM_TARGET}"
+
+      - name: Locate and hash release WASM
+        id: hash
+        run: |
+          set -euo pipefail
+          WASM_FILE="$(find "${RELEASE_WASM_DIR}" -maxdepth 1 -name '*.wasm' -type f | sort | head -n 1)"
+          if [ -z "${WASM_FILE}" ]; then
+            echo "::error::No release WASM artifact found in ${RELEASE_WASM_DIR}"
+            exit 1
+          fi
+          WASM_NAME="$(basename "${WASM_FILE}")"
+          WASM_SHA256="$(sha256sum "${WASM_FILE}" | awk '{print $1}')"
+          echo "wasm_name=${WASM_NAME}" >> "$GITHUB_OUTPUT"
+          echo "wasm_sha256=${WASM_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "wasm_path=${WASM_FILE}" >> "$GITHUB_OUTPUT"
+          echo "Built ${WASM_NAME}"
+          echo "SHA-256: ${WASM_SHA256}"
+
+      - name: Upload release WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm
+          path: ${{ steps.hash.outputs.wasm_path }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Write build hash record
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "wasm_name=${{ steps.hash.outputs.wasm_name }}"
+            echo "wasm_sha256=${{ steps.hash.outputs.wasm_sha256 }}"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > release-artifacts/build-hash.txt
+          cat release-artifacts/build-hash.txt
+
+      - name: Upload build hash record
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-hash
+          path: release-artifacts/build-hash.txt
+          if-no-files-found: error
+          retention-days: 90
+
+  propose:
+    name: Propose upgrade
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'propose'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.network }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: release-artifacts
+
+      - name: Download build hash record
+        uses: actions/download-artifact@v4
+        with:
+          name: build-hash
+          path: release-artifacts
+
+      - name: Verify downloaded WASM hash
+        run: |
+          set -euo pipefail
+          WASM_FILE="$(find release-artifacts -maxdepth 1 -name '*.wasm' -type f | sort | head -n 1)"
+          if [ -z "${WASM_FILE}" ]; then
+            echo "::error::No WASM artifact downloaded"
+            exit 1
+          fi
+          ACTUAL_SHA256="$(sha256sum "${WASM_FILE}" | awk '{print $1}')"
+          EXPECTED_SHA256="${{ needs.build.outputs.wasm_sha256 }}"
+          if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "::error::WASM hash mismatch: expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+            exit 1
+          fi
+          echo "Verified WASM hash: ${ACTUAL_SHA256}"
+
+      - name: Record proposed upgrade hash
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          PROPOSED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "action=propose"
+            echo "network=${{ github.event.inputs.network }}"
+            echo "contract_id=${{ github.event.inputs.contract_id }}"
+            echo "wasm_name=${{ needs.build.outputs.wasm_name }}"
+            echo "wasm_sha256=${{ needs.build.outputs.wasm_sha256 }}"
+            echo "commit=${GITHUB_SHA}"
+            echo "proposed_at=${PROPOSED_AT}"
+            echo "proposed_by=${GITHUB_ACTOR}"
+          } > release-artifacts/proposed-upgrade.txt
+          cat release-artifacts/proposed-upgrade.txt
+
+      - name: Append to audit log
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          if [ -f "release-artifacts/${AUDIT_LOG_FILE}" ]; then
+            cp "release-artifacts/${AUDIT_LOG_FILE}" "${AUDIT_LOG_FILE}"
+          else
+            touch "${AUDIT_LOG_FILE}"
+          fi
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=propose network=${{ github.event.inputs.network }} contract_id=${{ github.event.inputs.contract_id }} wasm=${{ needs.build.outputs.wasm_name }} sha256=${{ needs.build.outputs.wasm_sha256 }} commit=${GITHUB_SHA} actor=${GITHUB_ACTOR}" >> "${AUDIT_LOG_FILE}"
+          cp "${AUDIT_LOG_FILE}" "release-artifacts/${AUDIT_LOG_FILE}"
+          cat "${AUDIT_LOG_FILE}"
+
+      - name: Upload proposed upgrade artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: proposed-upgrade
+          path: release-artifacts/proposed-upgrade.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload audit log artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-audit-log
+          path: release-artifacts/${{ env.AUDIT_LOG_FILE }}
+          if-no-files-found: error
+          retention-days: 90
+
+  verify:
+    name: Verify pending upgrade
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'verify'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.network }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download proposed upgrade artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: proposed-upgrade
+          path: release-artifacts
+
+      - name: Download release WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: release-artifacts
+
+      - name: Verify pending upgrade hash
+        run: |
+          set -euo pipefail
+          PROPOSED_FILE="release-artifacts/proposed-upgrade.txt"
+          if [ ! -f "${PROPOSED_FILE}" ]; then
+            echo "::error::No proposed upgrade artifact found"
+            exit 1
+          fi
+          PROPOSED_SHA256="$(grep '^wasm_sha256=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          PROPOSED_NETWORK="$(grep '^network=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          PROPOSED_CONTRACT="$(grep '^contract_id=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          BUILT_SHA256="${{ needs.build.outputs.wasm_sha256 }}"
+
+          if [ "${PROPOSED_NETWORK}" != "${{ github.event.inputs.network }}" ]; then
+            echo "::error::Proposed upgrade network (${PROPOSED_NETWORK}) does not match requested network (${{ github.event.inputs.network }})"
+            exit 1
+          fi
+          if [ -n "${{ github.event.inputs.contract_id }}" ] && [ "${PROPOSED_CONTRACT}" != "${{ github.event.inputs.contract_id }}" ]; then
+            echo "::error::Proposed upgrade contract (${PROPOSED_CONTRACT}) does not match requested contract (${{ github.event.inputs.contract_id }})"
+            exit 1
+          fi
+          if [ "${PROPOSED_SHA256}" != "${BUILT_SHA256}" ]; then
+            echo "::error::Pending upgrade hash (${PROPOSED_SHA256}) does not match built WASM hash (${BUILT_SHA256})"
+            exit 1
+          fi
+
+          WASM_FILE="$(find release-artifacts -maxdepth 1 -name '*.wasm' -type f | sort | head -n 1)"
+          if [ -z "${WASM_FILE}" ]; then
+            echo "::error::No WASM artifact downloaded"
+            exit 1
+          fi
+          ACTUAL_SHA256="$(sha256sum "${WASM_FILE}" | awk '{print $1}')"
+          if [ "${ACTUAL_SHA256}" != "${PROPOSED_SHA256}" ]; then
+            echo "::error::Downloaded WASM hash (${ACTUAL_SHA256}) does not match pending upgrade hash (${PROPOSED_SHA256})"
+            exit 1
+          fi
+
+          echo "Pending upgrade verified:"
+          echo "  network=${PROPOSED_NETWORK}"
+          echo "  contract_id=${PROPOSED_CONTRACT}"
+          echo "  wasm_sha256=${PROPOSED_SHA256}"
+
+      - name: Append to audit log
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          if [ -f "release-artifacts/${AUDIT_LOG_FILE}" ]; then
+            cp "release-artifacts/${AUDIT_LOG_FILE}" "${AUDIT_LOG_FILE}"
+          else
+            touch "${AUDIT_LOG_FILE}"
+          fi
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=verify network=${{ github.event.inputs.network }} contract_id=${{ github.event.inputs.contract_id }} wasm=${{ needs.build.outputs.wasm_name }} sha256=${{ needs.build.outputs.wasm_sha256 }} commit=${GITHUB_SHA} actor=${GITHUB_ACTOR} result=verified" >> "${AUDIT_LOG_FILE}"
+          cp "${AUDIT_LOG_FILE}" "release-artifacts/${AUDIT_LOG_FILE}"
+          cat "${AUDIT_LOG_FILE}"
+
+      - name: Upload audit log artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-audit-log
+          path: release-artifacts/${{ env.AUDIT_LOG_FILE }}
+          if-no-files-found: error
+          retention-days: 90
+
+  execute:
+    name: Execute upgrade
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'execute'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.network }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download proposed upgrade artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: proposed-upgrade
+          path: release-artifacts
+
+      - name: Download release WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: release-artifacts
+
+      - name: Enforce timelock elapsed
+        run: |
+          set -euo pipefail
+          PROPOSED_FILE="release-artifacts/proposed-upgrade.txt"
+          if [ ! -f "${PROPOSED_FILE}" ]; then
+            echo "::error::No proposed upgrade artifact found; run the propose action first"
+            exit 1
+          fi
+          PROPOSED_AT="$(grep '^proposed_at=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          if [ -z "${PROPOSED_AT}" ]; then
+            echo "::error::Proposed upgrade artifact is missing proposed_at timestamp"
+            exit 1
+          fi
+          PROPOSED_EPOCH="$(date -u -d "${PROPOSED_AT}" +%s)"
+          NOW_EPOCH="$(date -u +%s)"
+          ELAPSED="$((NOW_EPOCH - PROPOSED_EPOCH))"
+          REQUIRED="${{ github.event.inputs.timelock_seconds }}"
+          echo "Proposed at: ${PROPOSED_AT} (epoch ${PROPOSED_EPOCH})"
+          echo "Current time: $(date -u +%Y-%m-%dT%H:%M:%SZ) (epoch ${NOW_EPOCH})"
+          echo "Elapsed: ${ELAPSED}s, required: ${REQUIRED}s"
+          if [ "${ELAPSED}" -lt "${REQUIRED}" ]; then
+            REMAINING="$((REQUIRED - ELAPSED))"
+            echo "::error::Timelock has not elapsed; ${REMAINING}s remaining before execution is allowed"
+            exit 1
+          fi
+          echo "Timelock elapsed; execution permitted"
+
+      - name: Verify pending upgrade hash before execution
+        run: |
+          set -euo pipefail
+          PROPOSED_FILE="release-artifacts/proposed-upgrade.txt"
+          PROPOSED_SHA256="$(grep '^wasm_sha256=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          PROPOSED_NETWORK="$(grep '^network=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          PROPOSED_CONTRACT="$(grep '^contract_id=' "${PROPOSED_FILE}" | cut -d'=' -f2)"
+          BUILT_SHA256="${{ needs.build.outputs.wasm_sha256 }}"
+
+          if [ "${PROPOSED_NETWORK}" != "${{ github.event.inputs.network }}" ]; then
+            echo "::error::Proposed upgrade network (${PROPOSED_NETWORK}) does not match requested network (${{ github.event.inputs.network }})"
+            exit 1
+          fi
+          if [ -n "${{ github.event.inputs.contract_id }}" ] && [ "${PROPOSED_CONTRACT}" != "${{ github.event.inputs.contract_id }}" ]; then
+            echo "::error::Proposed upgrade contract (${PROPOSED_CONTRACT}) does not match requested contract (${{ github.event.inputs.contract_id }})"
+            exit 1
+          fi
+          if [ "${PROPOSED_SHA256}" != "${BUILT_SHA256}" ]; then
+            echo "::error::Pending upgrade hash (${PROPOSED_SHA256}) does not match built WASM hash (${BUILT_SHA256})"
+            exit 1
+          fi
+
+          WASM_FILE="$(find release-artifacts -maxdepth 1 -name '*.wasm' -type f | sort | head -n 1)"
+          if [ -z "${WASM_FILE}" ]; then
+            echo "::error::No WASM artifact downloaded"
+            exit 1
+          fi
+          ACTUAL_SHA256="$(sha256sum "${WASM_FILE}" | awk '{print $1}')"
+          if [ "${ACTUAL_SHA256}" != "${PROPOSED_SHA256}" ]; then
+            echo "::error::Downloaded WASM hash (${ACTUAL_SHA256}) does not match pending upgrade hash (${PROPOSED_SHA256})"
+            exit 1
+          fi
+          echo "Hash verified before execution: ${PROPOSED_SHA256}"
+
+      - name: Execute upgrade
+        env:
+          UPGRADE_NETWORK: ${{ github.event.inputs.network }}
+          UPGRADE_CONTRACT_ID: ${{ github.event.inputs.contract_id }}
+          UPGRADE_WASM_SHA256: ${{ needs.build.outputs.wasm_sha256 }}
+        run: |
+          set -euo pipefail
+          WASM_FILE="$(find release-artifacts -maxdepth 1 -name '*.wasm' -type f | sort | head -n 1)"
+          echo "Executing upgrade on ${UPGRADE_NETWORK}"
+          echo "  contract_id=${UPGRADE_CONTRACT_ID}"
+          echo "  wasm=${WASM_FILE}"
+          echo "  sha256=${UPGRADE_WASM_SHA256}"
+          if [ -x scripts/upgrade-execute.sh ]; then
+            scripts/upgrade-execute.sh "${UPGRADE_NETWORK}" "${UPGRADE_CONTRACT_ID}" "${WASM_FILE}"
+          else
+            echo "No scripts/upgrade-execute.sh found; skipping on-chain execution (dry run)"
+          fi
+
+      - name: Append to audit log
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          if [ -f "release-artifacts/${AUDIT_LOG_FILE}" ]; then
+            cp "release-artifacts/${AUDIT_LOG_FILE}" "${AUDIT_LOG_FILE}"
+          else
+            touch "${AUDIT_LOG_FILE}"
+          fi
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) action=execute network=${{ github.event.inputs.network }} contract_id=${{ github.event.inputs.contract_id }} wasm=${{ needs.build.outputs.wasm_name }} sha256=${{ needs.build.outputs.wasm_sha256 }} commit=${GITHUB_SHA} actor=${GITHUB_ACTOR} result=executed" >> "${AUDIT_LOG_FILE}"
+          cp "${AUDIT_LOG_FILE}" "release-artifacts/${AUDIT_LOG_FILE}"
+          cat "${AUDIT_LOG_FILE}"
+
+      - name: Upload audit log artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-audit-log
+          path: release-artifacts/${{ env.AUDIT_LOG_FILE }}
+          if-no-files-found: error
+          retention-days: 90

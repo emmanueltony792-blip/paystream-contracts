@@ -110,6 +110,68 @@ pub struct Stream {
     pub immutable: bool,
 }
 
+/// Delivery channel for a notification alert (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyChannel {
+    /// In-app inbox delivery.
+    InApp,
+    /// Email delivery to the address stored in the preference.
+    Email,
+    /// Push delivery to the address stored in the preference.
+    Push,
+}
+
+/// Alert type a notification preference applies to (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyEventType {
+    /// Remaining stream balance fell below the configured threshold.
+    LowBalance,
+    /// Stream `stop_time` is approaching.
+    NearExpiry,
+}
+
+/// Per-recipient, per-event-type notification preference (BE-12 / #608).
+///
+/// Channels are independent: disabling one never affects the others. `email`
+/// and `push` require a non-empty destination; when absent the channel is
+/// treated as disabled by the notifier.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationPreference {
+    /// Recipient address the preference belongs to.
+    pub address: Address,
+    /// Event type this preference applies to.
+    pub event_type: NotifyEventType,
+    /// Whether in-app delivery is enabled.
+    pub in_app_enabled: bool,
+    /// Whether email delivery is enabled.
+    pub email_enabled: bool,
+    /// Email destination; required when `email_enabled` is true.
+    pub email_destination: Option<soroban_sdk::String>,
+    /// Whether push delivery is enabled.
+    pub push_enabled: bool,
+    /// Push destination; required when `push_enabled` is true.
+    pub push_destination: Option<soroban_sdk::String>,
+    /// Minimum seconds between two alerts for the same stream and event type.
+    pub throttle_seconds: u64,
+    /// Ledger timestamp of the last delivered alert, used for throttling.
+    pub last_notified_at: u64,
+}
+
+/// Per-stream notification opt-out record (BE-12 / #608).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamNotifyOptOut {
+    /// Recipient that opted out.
+    pub address: Address,
+    /// Stream the opt-out applies to.
+    pub stream_id: u64,
+    /// Event type opted out of.
+    pub event_type: NotifyEventType,
+}
+
 /// Lightweight projection of a stream for indexers polling many streams.
 ///
 /// Contains only the fields needed to display status and balances, avoiding
@@ -127,6 +189,40 @@ pub struct StreamSummary {
     pub remaining: i128,
     /// Payroll rate in tokens per second; zero for linear vest streams.
     pub rate: i128,
+}
+
+/// Per-employer slice of an employee's aggregate view (PROD-51 / #611).
+///
+/// Groups every stream an employee holds from a single employer, exposing the
+/// summed claimable amount and the per-stream payment history.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmployerAggregate {
+    /// Employer that funds the streams in this group.
+    pub employer: Address,
+    /// Sum of `claimable` across all streams in this group.
+    pub total_claimable: i128,
+    /// Sum of `withdrawn` across all streams in this group.
+    pub total_withdrawn: i128,
+    /// Per-stream summaries for this employer, in employee index order.
+    pub streams: Vec<StreamSummary>,
+}
+
+/// Multi-employer aggregate view for one employee (PROD-51 / #611).
+///
+/// Only ever returned to the authenticated employee themselves, so no other
+/// party can read an employee's cross-employer payment history.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmployeeAggregate {
+    /// Employee the aggregate belongs to.
+    pub employee: Address,
+    /// Sum of `claimable` across every employer stream.
+    pub total_claimable: i128,
+    /// Sum of `withdrawn` across every employer stream.
+    pub total_withdrawn: i128,
+    /// Groups, one per distinct employer, in first-seen employee index order.
+    pub employers: Vec<EmployerAggregate>,
 }
 
 /// Cold (rarely-read) stream fields relocated out of the hot `Stream` entry
@@ -218,10 +314,39 @@ pub struct StreamParams {
     /// starts from `cliff_time` once passed. Must be <= `stop_time` when both
     /// are set.
     pub cliff_time: Option<u64>,
+    /// Optional scheduled start timestamp (PROD-45). 0 means "start now".
+    /// Accrual begins at `start_time` (or the cliff, if later).
+    pub start_time: u64,
     /// Optional lifetime-withdrawable cap (SC-97). When set, the stream stops
     /// accruing/withdrawing once `withdrawn` reaches this value. `None` means
     /// no cap.
     pub max_withdrawable: Option<i128>,
+}
+
+/// Parameters of an existing stream, shaped for reuse as a template (PROD-46).
+///
+/// Returned by `clone_stream_params` so a client can prefill the create-stream
+/// form from an existing stream. `employee` is intentionally absent: the
+/// caller supplies a new employee when creating the cloned stream.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneStreamParams {
+    /// SEP-41 token contract address.
+    pub token: Address,
+    /// Gross amount to fund the cloned stream.
+    pub deposit: i128,
+    /// Payroll rate in tokens per second; zero for linear vest streams.
+    pub rate_per_second: i128,
+    /// Hard stop timestamp, or 0 for no hard stop.
+    pub stop_time: u64,
+    /// Optional cliff timestamp (PROD-17).
+    pub cliff_time: Option<u64>,
+    /// Optional lifetime-withdrawable cap (SC-97).
+    pub max_withdrawable: Option<i128>,
+    /// Stream kind: payroll or linear vest.
+    pub stream_type: StreamType,
+    /// Linear vest schedule, present only for linear vest streams.
+    pub vest_schedule: Option<LinearVestSchedule>,
 }
 
 /// Single beneficiary in a split stream, with their share in basis points.
@@ -268,12 +393,38 @@ pub enum SettleAuthMode {
 }
 
 /// Pending upgrade proposal for the time-lock upgrade mechanism (SEC-02).
+///
+/// Also records the hash of the WASM that was last executed so that
+/// [`crate::StreamContract::migrate`] can verify the running WASM hash
+/// against the proposed hash (SEC-50).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PendingUpgrade {
     /// Hash of the uploaded WASM the contract will upgrade to.
     pub wasm_hash: soroban_sdk::BytesN<32>,
     /// Earliest ledger timestamp at which `execute_upgrade` may run.
+    pub unlock_time: u64,
+}
+
+/// Pending protocol fee change proposal for the time-lock fee mechanism (SEC-41).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingProtocolFee {
+    /// Proposed fee in basis points (0..=100).
+    pub fee_bps: u32,
+    /// Proposed treasury address receiving collected fees.
+    pub treasury: Address,
+    /// Earliest ledger timestamp at which `execute_protocol_fee` may run.
+    pub unlock_time: u64,
+}
+
+/// Pending minimum-deposit change for the timelocked `set_min_deposit` flow (SEC-42).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingMinDeposit {
+    /// New minimum deposit that will take effect once the timelock elapses.
+    pub amount: i128,
+    /// Earliest ledger timestamp at which `execute_min_deposit` may run.
     pub unlock_time: u64,
 }
 
@@ -302,6 +453,10 @@ pub enum DataKey {
     AdminNonce,
     /// Contract-wide pause flag.
     Paused,
+    /// Circuit-breaker configuration (SEC-52): `CircuitBreakerConfig`.
+    CircuitBreakerConfig,
+    /// Circuit-breaker trip counter (SEC-52): number of automatic trips so far.
+    CircuitBreakerTrips,
     /// Pending admin for two-step admin transfer.
     PendingAdmin,
     /// Nonce bound to the pending admin proposal (front-running protection).
@@ -340,6 +495,8 @@ pub enum DataKey {
     LinearVestSchedule(u64),
     /// Pending WASM upgrade proposal (SEC-02).
     PendingUpgrade,
+    /// Pending protocol fee change proposal (SEC-41).
+    PendingProtocolFee,
     /// Timestamp at which a stream entered a terminal (Cancelled/Exhausted) state,
     /// used to enforce the 30-day archive waiting period.
     StreamEndedAt(u64),
@@ -615,3 +772,108 @@ pub struct ProtocolFeeConfig {
 /// is capped at `MAX_METADATA_ENTRIES` entries with each key/value limited to
 /// `MAX_METADATA_KEY_LEN` / `MAX_METADATA_VALUE_LEN` bytes. See #467.
 pub type StreamMetadata = Map<Symbol, Symbol>;
+
+// ---------------------------------------------------------------------------
+// PROD-60: Cancel preview (issue #620)
+// ---------------------------------------------------------------------------
+
+/// Read-only preview of the amounts that would result from cancelling a stream.
+///
+/// Returned by [`StreamContract::preview_cancel`] so the employer's UI can
+/// display the exact refund and employee claimable before the employer submits
+/// the real `cancel_stream` transaction. No state is mutated.
+///
+/// The fields mirror the data emitted by the `stream_cancelled` event (SC-68):
+/// - `claimable_amount` — tokens the employee would receive
+/// - `refund_amount`    — tokens returned to the employer
+/// - `fee_refund`       — protocol-fee share refunded to the employer for the
+///                        unstreamed portion of the deposit (SC-68)
+/// - `total_deposit`    — net deposit currently held by the contract (for display)
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CancelPreview {
+    /// Tokens currently claimable by the employee at the preview timestamp.
+    pub claimable_amount: i128,
+    /// Tokens that would be refunded to the employer (deposit − withdrawn − claimable).
+    pub refund_amount: i128,
+    /// Protocol-fee share refunded to the employer for the unstreamed portion.
+    pub fee_refund: i128,
+    /// Net deposit currently held in escrow for this stream.
+    pub total_deposit: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-61: Token-decimal amount formatting (issue #621)
+// ---------------------------------------------------------------------------
+
+/// Human-readable representation of a token amount formatted according to the
+/// token's registered decimal count (TOK-32).
+///
+/// Returned by [`StreamContract::format_token_amount`]. The contract reads the
+/// token's `decimals()` via SEP-41 and uses it to shift the integer `raw`
+/// amount into a string with the correct fractional part.
+///
+/// | Field       | Meaning                                                  |
+/// |-------------|----------------------------------------------------------|
+/// | `raw`       | The original integer amount (unchanged)                  |
+/// | `decimals`  | Decimal places read from the token metadata              |
+/// | `whole`     | Integer part of the formatted amount (before the period) |
+/// | `fractional`| Fractional part as a zero-padded string (e.g. "0070000") |
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormattedAmount {
+    /// Original integer amount in the token's smallest unit.
+    pub raw: i128,
+    /// Number of decimal places for this token (from token metadata).
+    pub decimals: u32,
+    /// Whole part of the amount (raw / 10^decimals).
+    pub whole: i128,
+    /// Fractional remainder as a zero-left-padded value (raw % 10^decimals).
+    pub fractional: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-62: Printable payslip generation (issue #622)
+// ---------------------------------------------------------------------------
+
+/// A single payslip record for one stream over a specified time period.
+///
+/// Returned by [`StreamContract::generate_payslip`]. The contract computes
+/// accrued tokens over `[period_start, period_end]` using the same per-second
+/// rate logic as `claimable_amount`. Access is restricted to the employer and
+/// the current receipt holder.
+///
+/// All amounts are in the token's smallest unit. Use [`FormattedAmount`]
+/// (via `format_token_amount`) for display-ready strings.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Payslip {
+    /// Stream identifier.
+    pub stream_id: u64,
+    /// Address of the employer (payer).
+    pub employer: Address,
+    /// Address of the receipt holder (payee).
+    pub employee: Address,
+    /// Token contract address.
+    pub token: Address,
+    /// Start of the period covered by this payslip (Unix seconds).
+    pub period_start: u64,
+    /// End of the period covered by this payslip (Unix seconds).
+    pub period_end: u64,
+    /// Tokens accrued during [period_start, period_end].
+    pub accrued: i128,
+    /// Cumulative total withdrawn from the stream as of `period_end`.
+    pub total_withdrawn: i128,
+    /// Rate per second active at `period_start`.
+    pub rate_per_second: i128,
+}
+
+// ---------------------------------------------------------------------------
+// PROD-63: One-time bonus (issue #623)
+// ---------------------------------------------------------------------------
+
+/// E045: pay_bonus amount must be positive.
+pub const ERR_BONUS_AMOUNT_ZERO: &str = "E045: bonus amount must be positive";
+
+/// E046: pay_bonus token must match the stream token.
+pub const ERR_BONUS_TOKEN_MISMATCH: &str = "E046: bonus token must match the stream token";

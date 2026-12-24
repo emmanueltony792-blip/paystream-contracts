@@ -28,6 +28,62 @@ building custom tooling.
 
 ---
 
+## Access-Control Matrix
+
+Every stream-contract entrypoint, the caller role it requires, whether Soroban
+`require_auth` is enforced, and any nonce or timelock requirement. Roles:
+
+- **anyone** — no caller restriction (read-only views, or permissionless calls).
+- **employer** — the stream's `employer` address.
+- **employee** — the stream's `employee` address (or current receipt owner).
+- **admin** — the address stored under `DataKey::Admin`.
+
+| Entrypoint | Caller role | Auth | Nonce | Timelock |
+|---|---|---|---|---|
+| `initialize` | anyone (first caller becomes admin) | `admin.require_auth()` | — | — |
+| `propose_admin` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `accept_admin` | pending admin | `new_admin.require_auth()` | must match pending nonce | — |
+| `cancel_admin_transfer` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_max_deposit` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_max_creates_per_ledger` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_low_balance_threshold` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `set_token_allowlist_enabled` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `add_token_to_allowlist` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `pause` / `unpause` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `propose_upgrade` | admin | `admin.require_auth()` | consumes admin nonce | starts upgrade timelock |
+| `execute_upgrade` | admin | `admin.require_auth()` | — | upgrade timelock elapsed |
+| `cancel_upgrade` | admin | `admin.require_auth()` | consumes admin nonce | — |
+| `migrate` | admin | `admin.require_auth()` | — | — |
+| `create_stream` | employer | `employer.require_auth()` | — | — |
+| `create_streams_batch` | employer | `employer.require_auth()` | — | — |
+| `withdraw` | employee | `employee.require_auth()` | — | — |
+| `withdraw_all` | employee | `employee.require_auth()` | — | — |
+| `transfer_receipt` | current receipt owner | `owner.require_auth()` | — | — |
+| `cancel_stream` | employer | `employer.require_auth()` | — | — |
+| `batch_cancel` | employer | `employer.require_auth()` | — | — |
+| `top_up` | employer | `employer.require_auth()` | — | — |
+| `set_auto_topup` | employer | `employer.require_auth()` | — | — |
+| `set_stream_metadata` | employer | `employer.require_auth()` | — | — |
+| `set_stream_cliff` | employer | `employer.require_auth()` | — | — |
+| `set_split_beneficiaries` | employer | `employer.require_auth()` | — | — |
+| `save_template` / `delete_template` | employer | `employer.require_auth()` | — | — |
+| `drain` | admin | `admin.require_auth()` | consumes admin nonce | drain timelock elapsed |
+| `get_stream`, `get_streams_by_employer`, `get_streams_by_employee`, `get_streams_in_range`, `get_stream_cliff`, `get_stream_metadata`, `get_split_beneficiaries`, `get_auto_topup`, `get_admin`, `get_admin_nonce`, `get_pending_admin`, `get_pending_admin_nonce`, `get_pending_upgrade`, `version`, `contract_event_version`, `is_token_allowlist_enabled`, `is_token_in_allowlist`, `claimable` | anyone | none (read-only) | — | — |
+
+Notes:
+
+- **Nonce** — admin mutations consume the stored admin nonce (`consume_admin_nonce`);
+  a stale or replayed nonce fails with `Error::BadNonce` (E009).
+- **Timelock** — `execute_upgrade` requires the upgrade timelock
+  (`UPGRADE_TIMELOCK`) to have elapsed since `propose_upgrade`; `drain` requires
+  the drain timelock (`DRAIN_TIMELOCK_SECONDS`) to have elapsed since the drain
+  was proposed.
+- **Least privilege** — admin-only entrypoints are limited to global parameters,
+  upgrades, and emergency drain; per-stream mutations are restricted to the
+  stream's employer, employee, or receipt owner. Views are permissionless.
+
+---
+
 ## REST API (v1)
 
 The backend exposes the indexed stream data over a versioned REST API so
@@ -1444,6 +1500,13 @@ and recreating it. Set `new_stop_time` to `0` to make the stream indefinite. A
 nonzero timestamp cannot precede `last_withdraw_time`, so this operation cannot
 move the hard stop behind the stream's current accrual baseline.
 
+**Maximum extension (SC-111):** a nonzero `new_stop_time` must not be more than
+`MAX_STOP_TIME_OFFSET` (10 years = `315_360_000` seconds) after the current ledger
+timestamp. The cap is measured from *now* (not from the stream's start) and is
+inclusive: `now + 315_360_000` is accepted, `now + 315_360_001` fails with
+`ERR_STOP_TIME_TOO_FAR`. `0` (indefinite) is always allowed. This is the same cap
+`create_stream` applies.
+
 **Caller:** Employer
 
 | Parameter | Type | Description |
@@ -1458,7 +1521,8 @@ move the hard stop behind the stream's current accrual baseline.
 - Panics if stream not found
 - E017 if the stream is not Active
 - E018 if caller is not the stream's employer
-- E030 if nonzero `new_stop_time` is before `last_withdraw_time`
+- E039 if nonzero `new_stop_time` is before `last_withdraw_time`
+- E030 (`ERR_STOP_TIME_TOO_FAR`) if nonzero `new_stop_time` is more than 10 years after the current ledger time
 
 **Emitted event:** `stop_time_updated(stream_id, old_stop_time, new_stop_time)`
 
@@ -1491,7 +1555,8 @@ fails validation the whole batch reverts and no stop time is changed. A
 - Panics if any stream is not found
 - E017 if any stream is not Active
 - E018 if any stream does not belong to `employer`
-- E030 if any nonzero `new_stop_time` is before that stream's `last_withdraw_time`
+- E039 if any nonzero `new_stop_time` is before that stream's `last_withdraw_time`
+- E030 (`ERR_STOP_TIME_TOO_FAR`) if any nonzero `new_stop_time` is more than 10 years after the current ledger time
 
 **Emitted event:** one `stop_time_updated(stream_id, old_stop_time, new_stop_time)` per entry
 
@@ -2676,6 +2741,111 @@ stellar contract invoke --id <TOKEN_ID> --source <ANY_KEY> --network testnet \
 
 ---
 
+### `increase_allowance`
+
+Atomically increase the allowance granted by `owner` to `spender` by `delta`
+(SEP-41 convention, TOK-27). The new allowance is computed relative to the
+current allowance, which avoids the lost-update race of read-modify-write
+`approve` calls. If the existing allowance has expired it is treated as `0`
+before the increase is applied.
+
+**Caller:** `owner` (requires auth)
+
+| Parameter | Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner |
+| `spender` | `Address` | Address whose allowance is increased |
+| `delta` | `i128` | Amount to add to the current allowance (must be > 0) |
+| `expiration_ledger` | `u32` | Last ledger sequence at which the resulting allowance is valid |
+
+**Returns:** `i128` — the new allowance amount
+
+**Errors:**
+- Panics if `delta` ≤ 0
+- Panics if `expiration_ledger` is before the current ledger sequence
+- T001 if `current_allowance + delta` would overflow `i128`
+
+**Events:** emits `approve` with topics `("approve", owner, spender)` and data
+`(amount, expiration_ledger)`, where `amount` is the new allowance.
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <OWNER_KEY> --network testnet \
+  -- increase_allowance --owner <OWNER_ADDRESS> --spender <SPENDER_ADDRESS> \
+  --delta 1000 --expiration_ledger 1000000
+```
+
+---
+
+### `decrease_allowance`
+
+Atomically decrease the allowance granted by `owner` to `spender` by `delta`
+(SEP-41 convention, TOK-27). The new allowance is computed relative to the
+current allowance. If the existing allowance has expired it is treated as `0`.
+The allowance is floored at `0`: decreasing by more than the current allowance
+revokes the allowance (sets it to `0`) rather than failing.
+
+**Caller:** `owner` (requires auth)
+
+| Parameter |Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner |
+| `spender` | `Address` | Address whose allowance is decreased |
+| `delta` | `i128` | Amount to subtract from the current allowance (must be > 0) |
+| `expiration_ledger` | `u32` | Last ledger sequence at which the resulting allowance is valid |
+
+**Returns:** `i128` — the new allowance amount (`0` when revoked)
+
+**Errors:**
+- Panics if `delta` ≤ 0
+- Panics if `expiration_ledger` is before the current ledger sequence
+
+**Revocation:** when the resulting allowance is `0` the allowance is revoked
+and `allowance(owner, spender)` returns `0` regardless of the expiration.
+
+**Events:** emits `approve` with topics `("approve", owner, spender)` and data
+`(amount, expiration_ledger)`, where `amount` is the new allowance (`0` on
+revocation).
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <OWNER_KEY> --network testnet \
+  -- decrease_allowance --owner <OWNER_ADDRESS> --spender <SPENDER_ADDRESS> \
+  --delta 500 --expiration_ledger 1000000
+```
+
+---
+
+### `allowances_by_owner`
+
+Read-only, paginated enumeration of the active allowances granted by an owner
+(TOK-28), for dashboards and auditors reviewing approvals. Returns
+`(spender, amount, expiration_ledger)` triples for allowances that are still
+active at the current ledger sequence; expired allowances (and allowances with
+a zero amount) are filtered out.
+
+**Caller:** Anyone (no auth required)
+
+| Parameter | Type | Description |
+|---|---|---|
+| `owner` | `Address` | Token owner whose allowances are listed |
+| `offset` | `u32` | Number of active allowances to skip |
+| `limit` | `u32` | Maximum number of entries to return; capped at 50, `0` returns an empty vector |
+
+**Returns:** `Vec<(Address, i128, u32)>` — `(spender, amount, expiration_ledger)`
+pairs for active allowances, in spender order; empty when the owner has no
+active allowances or `offset` is at or beyond the total.
+
+**Errors:** None (an owner with no allowances returns an empty vector)
+
+**Example:**
+```bash
+stellar contract invoke --id <TOKEN_ID> --source <ANY_KEY> --network testnet \
+  -- allowances_by_owner --owner <OWNER_ADDRESS> --offset 0 --limit 20
+```
+
+---
+
 ### `transfer_from`
 
 Transfer tokens on behalf of `from` using an existing allowance.
@@ -2922,6 +3092,39 @@ Deducts `amount` from both `from`'s balance and `spender`'s allowance. Emits `bu
 stellar contract invoke --id <TOKEN_ID> --source <SPENDER_KEY> --network testnet \
   -- burn_from --spender <SPENDER_ADDRESS> --from <FROM_ADDRESS> --amount 500
 ```
+
+---
+
+### Token interface generation and CI drift check (TOK-34)
+
+The token contract's machine-readable interface is committed as
+`contracts/token/interface.json`, mirroring the stream contract's committed
+interface. It is generated from the contract's exported functions and must be
+regenerated whenever a public token entry point, parameter, return type or
+error changes.
+
+**Generate / refresh the interface:**
+
+```bash
+# Regenerate the token interface.json from the contract source
+./scripts/generate-interface.sh token
+```
+
+**CI drift check:** CI runs `scripts/check-interface.sh token`, which
+regenerates the interface into a temporary file and fails the build if it
+differs from the committed `contracts/token/interface.json`. This mirrors the
+existing stream-contract check and keeps the committed interface aligned with
+the deployed WASM (BE-15 / OPS-52).
+
+**Local pre-commit check:**
+
+```bash
+./scripts/check-interface.sh token
+```
+
+If the check fails, run the generator above and commit the updated
+`contracts/token/interface.json` alongside the contract change. Do not edit
+`interface.json` by hand — it is a generated artifact.
 
 ---
 
@@ -3220,11 +3423,12 @@ Keep this table in sync with that file (see [CONTRIBUTING.md](../CONTRIBUTING.md
 | E029 | `ERR_BATCH_TOO_LARGE` | Batch contains more entries than the configured maximum batch size (default 50) | `create_streams_batch`, `cancel_streams_batch`, `pause_stream_batch`, `resume_stream_batch`, `get_streams_batch`, `claimable_batch` | Split the operation into batches no larger than the configured maximum (see `set_max_batch_size`) |
 | HTTP 401 | `unauthorized` (indexer) | Missing or revoked API key on a write/subscribe endpoint | Indexer write/subscribe endpoints | Issue a key via `POST /api-keys` and send it as `Authorization: Bearer <key>` |
 | HTTP 429 | `rate_limited` (indexer) | Token bucket exhausted for the key or IP | All indexer endpoints | Wait `Retry-After` seconds and retry with backoff |
-| E030 | `ERR_INVALID_STOP_TIME` | Nonzero stop time precedes last withdrawal | `update_stop_time` | Use 0 or a timestamp at/after `last_withdraw_time` |
+| E030 | `ERR_STOP_TIME_TOO_FAR` | Nonzero stop time is more than 10 years (`MAX_STOP_TIME_OFFSET`) from now | `create_stream`, `create_streams_batch`, `update_stop_time`, `update_stop_time_batch` | Use 0 or a timestamp at most `now + 315_360_000` |
+| E039 | `ERR_INVALID_STOP_TIME` | Nonzero stop time precedes last withdrawal | `update_stop_time`, `update_stop_time_batch` | Use 0 or a timestamp at/after `last_withdraw_time` |
 | E036 | `ERR_IMMUTABLE_STREAM` | Stream is immutable and cannot be cancelled or paused | `cancel_stream`, `cancel_streams_batch`, `pause_stream`, `pause_stream_batch` | Immutable streams (SC-77) can only end by exhausting their deposit; create a non-immutable stream if cancellation is required |
 | E037 | `ERR_INVALID_RATE_SCHEDULE` | Rate schedule is unsorted, contains a past timestamp, or has an out-of-range rate | `create_stream`, `set_rate_schedule` | Pass strictly ascending future timestamps with rates in `1..=1,000,000,000` |
 | E038 | `ERR_INVALID_MILESTONES` | Milestone schedule is empty, unsorted, or has non-monotonic / out-of-range fractions | `create_milestone_vest` | Pass ascending timestamps with cumulative fractions in `0..=10,000` |
-| T001 | `ERR_OVERFLOW` (token) | Token arithmetic overflow | Token `mint`, `mint_to_batch`, `transfer`, `transfer_from` | Use smaller amounts |
+| T001 | `ERR_OVERFLOW` (token) | Token arithmetic overflow | Token `mint`, `mint_to_batch`, `transfer`, `transfer_from`, `increase_allowance` | Use smaller amounts |
 | T002 | `ERR_PAUSED` (token) | Token is paused | Token `transfer`, `transfer_from`, `burn`, `burn_from` | Wait for the admin to call `unpause_token` |
 | T003 | `ERR_BATCH_TOO_LARGE` (token) | More than 50 recipients | Token `mint_to_batch` | Split into batches of at most 50 |
 

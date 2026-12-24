@@ -5,9 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> **Note:** Entries below the `0.2.0` section are historical and were maintained by hand.
+> From this point forward, this file is generated and updated automatically by
+> [release-please](https://github.com/googleapis/release-please) from conventional commit
+> PR titles (see `release-please-config.json` and `.github/workflows/release-please.yml`).
+> Do not edit the generated sections manually — release-please will overwrite them on the
+> next release. Commit messages must follow
+> [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`,
+> `docs:`, `refactor:`, `perf:`, `test:`, `ci:`, `build:`, `revert:`), with `!` or a
+> `BREAKING CHANGE:` footer for breaking changes.
+
 ## [Unreleased]
 
-_Changes after the v0.2.0 release will be listed here._
+_Changes after the v0.2.0 release are tracked automatically by release-please and will be
+listed here (and in the next tagged release section) when the release PR is merged._
+
+### Added
+- SLSA provenance generation for release WASM artifacts, verified in the release workflow with cosign and slsa-verifier and published with the release; see `docs/slsa-provenance.md` (OPS-31, closes #505).
+- ADR-008 documenting the archive / TTL strategy (DOC-48, closes #547).
+- `docs/bug-bounty.md` with bug-bounty scope, rewards, rules and payout process (SEC-55, closes #601).
+
+### Changed
+- `update_stop_time` and `update_stop_time_batch` now enforce `MAX_STOP_TIME_OFFSET` (10 years from now) and fail with `ERR_STOP_TIME_TOO_FAR` (E030); boundary tests added (SC-111, closes #479).
 
 ## [0.2.0] - Unreleased
 

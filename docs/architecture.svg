@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420" role="img" aria-labelledby="title desc">
+  <title id="title">PayStream Architecture</title>
+  <desc id="desc">Diagram showing employer and employee actors interacting with PayStream stream and token contracts on Stellar/Soroban, with indexer/API and dashboard reading on-chain state and events.</desc>
+  <style>
+    .box{fill:#fff;stroke:#1f2937;stroke-width:2;rx:10;ry:10}
+    .soft{fill:#f8fafc}
+    .contract{fill:#eff6ff;stroke:#1d4ed8}
+    .infra{fill:#f0fdf4;stroke:#15803d}
+    .actor{fill:#fff7ed;stroke:#c2410c}
+    .label{font:14px Arial, Helvetica, sans-serif;fill:#111827}
+    .small{font:12px Arial, Helvetica, sans-serif;fill:#374151}
+    .title{font:700 16px Arial, Helvetica, sans-serif;fill:#111827}
+    .arrow{stroke:#374151;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    .dash{stroke:#6b7280;stroke-width:2;stroke-dasharray:6 4;fill:none;marker-end:url(#arrow)}
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+      <path d="M0,0 L9,3 L0,6 z" fill="#374151" />
+    </marker>
+  </defs>
+
+  <rect class="box actor" x="30" y="60" width="140" height="70"/>
+  <text class="title" x="100" y="90" text-anchor="middle">Employer</text>
+  <text class="small" x="100" y="110" text-anchor="middle">create/top-up/cancel</text>
+
+  <rect class="box actor" x="30" y="250" width="140" height="70"/>
+  <text class="title" x="100" y="280" text-anchor="middle">Employee</text>
+  <text class="small" x="100" y="300" text-anchor="middle">withdraw/claim</text>
+
+  <rect class="box contract" x="250" y="120" width="210" height="150"/>
+  <text class="title" x="355" y="150" text-anchor="middle">Stream Contract</text>
+  <text class="small" x="355" y="175" text-anchor="middle">streams, escrow state</text>
+  <text class="small" x="355" y="195" text-anchor="middle">claimable/withdraw/cancel</text>
+  <text class="small" x="355" y="215" text-anchor="middle">admin/pause/upgrade</text>
+  <text class="small" x="355" y="235" text-anchor="middle">emits events</text>
+
+  <rect class="box contract" x="250" y="320" width="210" height="70"/>
+  <text class="title" x="355" y="350" text-anchor="middle">Token Contract (SEP-41)</text>
+  <text class="small" x="355" y="370" text-anchor="middle">transfer escrowed funds</text>
+
+  <rect class="box infra" x="560" y="70" width="170" height="90"/>
+  <text class="title" x="645" y="100" text-anchor="middle">Indexer / API</text>
+  <text class="small" x="645" y="122" text-anchor="middle">ingest events</text>
+  <text class="small" x="645" y="140" text-anchor="middle">query/read models</text>
+
+  <rect class="box infra" x="780" y="70" width="170" height="90"/>
+  <text class="title" x="865" y="100" text-anchor="middle">Dashboard</text>
+  <text class="small" x="865" y="122" text-anchor="middle">employer/employee UI</text>
+  <text class="small" x="865" y="140" text-anchor="middle">wallet-signed actions</text>
+
+  <rect class="box soft" x="560" y="240" width="390" height="130"/>
+  <text class="title" x="755" y="270" text-anchor="middle">Stellar / Soroban Network</text>
+  <text class="small" x="755" y="292" text-anchor="middle">RPC, ledger state, transaction execution</text>
+  <text class="small" x="755" y="314" text-anchor="middle">contract IDs configured per network</text>
+  <text class="small" x="755" y="336" text-anchor="middle">(testnet/mainnet)</text>
+
+  <path class="arrow" d="M170,95 C210,95 220,150 250,150"/>
+  <text class="small" x="190" y="112">tx</text>
+  <path class="arrow" d="M170,285 C210,285 220,235 250,235"/>
+  <text class="small" x="190" y="272">tx</text>
+
+  <path class="arrow" d="M355,270 L355,320"/>
+  <text class="small" x="365" y="300">token transfer</text>
+
+  <path class="dash" d="M460,170 C510,170 520,120 560,120"/>
+  <text class="small" x="485" y="132">events/state</text>
+  <path class="arrow" d="M730,115 L780,115"/>
+  <text class="small" x="742" y="105">API</text>
+
+  <path class="dash" d="M865,160 L865,240"/>
+  <text class="small" x="875" y="205">read/config</text>
+  <path class="dash" d="M645,160 L645,240"/>
+  <text class="small" x="655" y="205">RPC/index</text>
+
+  <path class="arrow" d="M460,230 C520,260 560,290 560,290"/>
+  <text class="small" x="500" y="282">deploy/invoke</text>
+</svg>

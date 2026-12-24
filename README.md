@@ -16,7 +16,11 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 >
 > **Deploying the dashboard?** Follow the **[Dashboard Deployment Guide](docs/dashboard-deployment.md)** for Vercel and self-hosted Node setups.
 
+**Product/design docs:** [mobile research](docs/mobile-stream-tracking-research.md), [webhook subscriptions](docs/webhook-subscription-management.md), [tax/compliance export](docs/compliance-tax-reporting-export.md), [read-only share links](docs/read-only-stream-share-links.md).
+
 ---
+
+- **CI quality gates** — interface diff, coverage floor, fuzz cadence/corpus, and benchmark regression checks: [docs/ci.md](docs/ci.md)
 
 ## Why PayStream?
 
@@ -25,6 +29,7 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 - **Transparent** — every stream, withdrawal, and cancellation is an immutable on-chain event
 - **Stellar-native** — built on Stellar's fast, low-fee infrastructure with Soroban smart contracts
 - **Flexible** — pause, resume, top-up, or cancel streams; optional hard stop time
+- **Bounty-friendly** - contribution and bounty claim process in [docs/bounties.md](docs/bounties.md) (funding config: [.github/FUNDING.yml](.github/FUNDING.yml))
 - **Multi-token** — each stream can use any [SEP-41](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md) compliant token; employer and employee can run concurrent streams in different assets
 - **Native XLM** — stream Stellar's native asset via its Stellar Asset Contract (SAC) address; no custom token deployment needed (see [docs/testnet.md](docs/testnet.md#native-xlm-streams-sac))
 - **Multi-network** — the same indexer and dashboard stack runs against testnet or mainnet; the network is selected by environment, with per-network passphrase, RPC URL, and contract IDs validated at startup
@@ -36,6 +41,15 @@ PayStream lets employers stream salaries to employees in real-time, per-second. 
 The indexer and API are not testnet-only. The active network is chosen by environment, and each network supplies its own passphrase, RPC endpoint, and contract IDs. Both the indexer and the API refuse to start if the configured passphrase does not match the network, and contract IDs are validated against the selected network before any work begins — so switching between testnet and mainnet requires no code changes.
 
 See the [operations runbook](docs/operations.md) for the full list of network environment variables and step-by-step instructions for switching networks.
+
+## Reproducible builds
+
+Release WASM builds are reproducible from a clean checkout using pinned toolchain/CLI settings. See [docs/reproducible-builds.md](docs/reproducible-builds.md).
+
+## Bounties
+
+- Claim/process: [docs/bounty-workflow.md](docs/bounty-workflow.md)
+- Rules and active tracks: [docs/bounties.md](docs/bounties.md)
 
 ## Indexer Backfill & Catch-Up
 
@@ -50,6 +64,10 @@ Progress is observable and resumable: the high-water mark is persisted, so an in
 =======
 
 ## Architecture
+
+![PayStream architecture diagram showing employer/employee, stream and token contracts, indexer/API, dashboard, and Stellar Soroban network](docs/architecture.svg)
+
+*Diagram source (editable): [docs/architecture.svg](docs/architecture.svg)*
 
 Solid arrows are contract calls made by each actor; dashed arrows are token transfers.
 
@@ -230,7 +248,7 @@ To report a vulnerability, please **do not** open a public issue. Instead, email
 
 For encrypted reporting, use our PGP key (fingerprint published in [SECURITY.md](SECURITY.md)) or contact us via Signal at the number listed there.
 
-See [SECURITY.md](SECURITY.md) for the full disclosure policy and supported versions.
+See [SECURITY.md](SECURITY.md) for the full disclosure policy and supported versions. Bug-bounty scope, reward tiers, rules and payout process: [docs/bug-bounty.md](docs/bug-bounty.md). Release artifacts ship with verifiable [SLSA provenance](docs/slsa-provenance.md).
 
 ## Handsoff notes
 

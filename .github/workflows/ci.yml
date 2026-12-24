@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: '0 6 * * 1'
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
@@ -62,7 +66,7 @@ jobs:
         if: failure() && matrix.toolchain == 'nightly'
         run: |
           echo "::warning::Tests failed on nightly Rust (non-blocking)"
-          echo "⚠️ Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
+          echo "?? Nightly Rust build/tests failed (non-blocking)." >> "$GITHUB_STEP_SUMMARY"
 
   build-wasm:
     name: Build WASM
@@ -109,14 +113,14 @@ jobs:
             size=$(stat -c %s "$f")
             name=$(basename "$f")
             if [ "$size" -gt "$MAX" ]; then
-              state="❌ exceeds 128 KB"
+              state="? exceeds 128 KB"
               echo "::error file=$f::$name is $size bytes, exceeding the 128 KB limit"
               status=1
             elif [ "$size" -gt "$WARN" ]; then
-              state="⚠️ exceeds 100 KB"
+              state="?? exceeds 100 KB"
               echo "::warning file=$f::$name is $size bytes, approaching the 128 KB limit"
             else
-              state="✅ ok"
+              state="? ok"
             fi
             echo "| $name | $size | $((size / 1024)) | $state |" >> "$GITHUB_STEP_SUMMARY"
           done
@@ -160,6 +164,44 @@ jobs:
 
           echo "Contract interface matches committed baseline."
 
+      - name: Check token contract interface diff
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/paystream_token.wasm
+          BASELINE=contracts/token/interface.json
+          GENERATED=$(mktemp)
+
+          if [ ! -f "$WASM" ]; then
+            echo "::error::Compiled WASM not found at $WASM"
+            exit 1
+          fi
+          if [ ! -f "$BASELINE" ]; then
+            echo "::error::Committed interface spec not found at $BASELINE"
+            exit 1
+          fi
+
+          stellar contract bindings json --wasm "$WASM" --output "$GENERATED"
+
+          if ! diff -u "$BASELINE" "$GENERATED"; then
+            {
+              echo "### ❌ Token contract interface changed"
+              echo ""
+              echo "The public interface of the token contract differs from the committed"
+              echo "baseline at \`$BASELINE\`. This is a breaking change for clients."
+              echo ""
+              echo "If the change is intentional, regenerate the baseline and commit it:"
+              echo ""
+              echo '```'
+              echo "stellar contract bindings json --wasm $WASM --output $BASELINE"
+              echo '```'
+              echo ""
+              echo "See CONTRIBUTING.md for details."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error file=$BASELINE::Token contract interface changed; see diff above and CONTRIBUTING.md"
+            exit 1
+          fi
+
+          echo "Token contract interface matches committed baseline."
+
       - name: Check SDK bindings drift
         run: |
           WASM=target/wasm32-unknown-unknown/release/paystream_stream.wasm
@@ -190,7 +232,9 @@ jobs:
           fi
 
           echo "SDK bindings match interface.json."
-=======
+
+      - name: Check contract interfaces and SDK bindings
+        run: scripts/check-interface.sh
 
       - name: Upload WASM artifacts
         uses: actions/upload-artifact@v7
@@ -203,10 +247,42 @@ jobs:
     uses: ./.github/workflows/dashboard-ci.yml
     secrets: inherit
 
+  trivy-image-scan:
+    name: Trivy Image Scan (runtime)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build runtime image
+        run: docker build --target runtime -t paystream-runtime:scan .
+
+      - name: Scan runtime image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: paystream-runtime:scan
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 1
+
+      - name: Upload Trivy SARIF report
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-runtime-image
+
   scheduled-summary:
     name: Scheduled CI summary
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: [test, build-wasm, dashboard]
+    needs: [test, build-wasm, dashboard, trivy-image-scan]
     runs-on: ubuntu-latest
     steps:
       - name: Report scheduled results
@@ -214,6 +290,7 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           WASM_RESULT: ${{ needs.build-wasm.result }}
           DASHBOARD_RESULT: ${{ needs.dashboard.result }}
+          TRIVY_RESULT: ${{ needs.trivy-image-scan.result }}
         run: |
           {
             echo "## Weekly scheduled CI"
@@ -221,8 +298,9 @@ jobs:
             echo "- Toolchain matrix: $TEST_RESULT"
             echo "- WASM build: $WASM_RESULT"
             echo "- Dashboard: $DASHBOARD_RESULT"
+            echo "- Trivy image scan: $TRIVY_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$TEST_RESULT" == "failure" || "$WASM_RESULT" == "failure" || "$DASHBOARD_RESULT" == "failure" ]]; then
+          if [[ "$TEST_RESULT" == "failure" || "$WASM_RESULT" == "failure" || "$DASHBOARD_RESULT" == "failure" || "$TRIVY_RESULT" == "failure" ]]; then
             echo "A scheduled CI job failed. Review the failed job logs above."
           else
             echo "Scheduled CI completed without blocking failures."

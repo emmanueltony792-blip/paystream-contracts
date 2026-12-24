@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  # Tags are created by release-please (vX.Y.Z) when a release PR is merged.
   push:
     tags:
       - 'v*.*.*'
@@ -14,6 +15,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
+  CARGO_CYCLONEDX_VERSION: 0.5.7
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
@@ -49,6 +51,23 @@ jobs:
       - name: Build contracts
         run: stellar contract build
 
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Generate CycloneDX SBOM from Cargo.lock
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
+          # cargo-cyclonedx writes one SBOM per workspace member; merge/collect them
+          # into a single release SBOM at the repository root.
+          mkdir -p sbom
+          find . -name 'sbom.cdx.json' -not -path './target/*' -exec cp {} sbom/ \;
+          if [ -z "$(ls -A sbom 2>/dev/null)" ]; then
+            echo "::error::No SBOM generated from Cargo.lock"
+            exit 1
+          fi
+          ls -la sbom
+
       - name: Generate SHA256 checksums
         id: hash
         run: |
@@ -58,7 +77,7 @@ jobs:
           echo "hashes=$(base64 -w0 checksums.sha256)" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
 
       - name: Sign WASM artifacts with cosign (keyless)
         env:
@@ -85,12 +104,15 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          # release-please already creates the release (with generated notes
+          # from CHANGELOG.md); this step attaches the built artifacts to it.
           files: |
             target/wasm32-unknown-unknown/release/*.wasm
             target/wasm32-unknown-unknown/release/*.cosign.bundle
             target/wasm32-unknown-unknown/release/checksums.sha256
+            sbom/*.cdx.json
             benchmark-results/**
-          generate_release_notes: true
+          generate_release_notes: false
 
       - name: Remind to refresh gas cost reference
         run: |
@@ -113,25 +135,90 @@ jobs:
               echo "::warning::No benchmark artifact found; refresh the gas cost table manually from the latest benchmark run."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-=======
 
-      - name: Update CHANGELOG.md with release notes
-        run: |
-          chmod +x scripts/update-changelog.sh
-          ./scripts/update-changelog.sh "${GITHUB_REF_NAME}" "${{ github.repository }}" "${{ secrets.GITHUB_TOKEN }}"
-          
-          # Configure git and commit the changes
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add CHANGELOG.md
-          git commit -m "chore: update CHANGELOG.md for ${GITHUB_REF_NAME}"
-          git push origin HEAD:${GITHUB_REF_NAME}
+      # NOTE: CHANGELOG.md is generated automatically by release-please
+      # (.github/workflows/release-please.yml) from conventional commit PR titles.
+      # The legacy scripts/update-changelog.sh step is intentionally disabled so
+      # it does not conflict with generated changelog entries.
 
       - name: Upload WASM for testnet deploy
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-wasm
-          path: target/wasm32-unknown-unknown/release/*.wasm
+          path: |
+            target/wasm32-unknown-unknown/release/*.wasm
+            target/wasm32-unknown-unknown/release/*.cosign.bundle
+            target/wasm32-unknown-unknown/release/checksums.sha256
+
+  # OPS-31: SLSA Level 3 build provenance for the release WASM artifacts. The
+  # generator runs in an isolated reusable workflow, signs keylessly, and uploads
+  # `multiple.intoto.jsonl` to the GitHub release next to the WASM files.
+  provenance:
+    name: SLSA provenance
+    needs: release
+    if: github.event_name == 'push'
+    permissions:
+      actions: read
+      id-token: write
+      contents: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: ${{ needs.release.outputs.hashes }}
+      upload-assets: true
+
+  # Fails the release pipeline if the published artifacts cannot be verified.
+  verify-provenance:
+    name: Verify provenance (cosign + slsa-verifier)
+    needs: [release, provenance]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-wasm
+          path: artifacts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.provenance.outputs.provenance-name }}
+          path: provenance
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Verify keyless signatures with cosign
+        run: |
+          cd artifacts
+          for wasm in *.wasm; do
+            echo "cosign verify-blob ${wasm}"
+            cosign verify-blob \
+              --bundle "${wasm}.cosign.bundle" \
+              --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${wasm}"
+          done
+
+      - name: Install slsa-verifier
+        uses: slsa-framework/slsa-verifier/actions/installer@v2.7.1
+
+      - name: Verify SLSA provenance
+        run: |
+          cd artifacts
+          for wasm in *.wasm; do
+            echo "slsa-verifier verify-artifact ${wasm}"
+            slsa-verifier verify-artifact "${wasm}" \
+              --provenance-path "../provenance/${{ needs.provenance.outputs.provenance-name }}" \
+              --source-uri "github.com/${{ github.repository }}" \
+              --source-tag "${{ github.ref_name }}"
+          done
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-sbom
+          path: sbom/*.cdx.json
 
   publish-image:
     name: Publish container image to GHCR
@@ -144,10 +231,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -155,7 +242,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -164,7 +251,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Build and push multi-stage image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: runtime

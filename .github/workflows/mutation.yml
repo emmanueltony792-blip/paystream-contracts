@@ -9,8 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-jobs:
-  mutation-test:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:mutation-test:
     name: cargo-mutants (stream contract core math)
     runs-on: ubuntu-latest
     steps:

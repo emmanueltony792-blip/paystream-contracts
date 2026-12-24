@@ -78,3 +78,51 @@ All admin and governance actions are indexed for audit: `propose_admin`/`accept_
 - [ ] `/healthz` and `/readyz` return healthy responses
 - [ ] Lag alert configured and routed to OPS monitoring
 - [ ] Admin audit trail queryable by admin address; unexpected-admin-action alerts verified
+
+## Incident Response Playbook (OPS-52)
+
+### Severity levels
+
+| Severity | Meaning | Examples | Response target |
+|---|---|---|---|
+| SEV-1 Critical | Active fund loss / exploit / unauthorized admin action | Drain exploit, malicious upgrade, key compromise | Page immediately; pause contract if safe |
+| SEV-2 High | Core function broken, no confirmed fund loss | Withdraw/create failing, broken upgrade, indexer outage blocking ops | Respond within 30 min; mitigate same day |
+| SEV-3 Medium | Degraded/non-critical issue | Delayed indexing, UI/reporting issue, docs mismatch | Respond within 1 business day |
+| SEV-4 Low | Minor issue / question | Cosmetic bug, non-urgent improvement | Triage in normal backlog |
+
+### On-call and contact path
+
+- Primary: repository maintainers / contract admins (GitHub: @veracindarella maintainers team; Security contact per [SECURITY.md](../../SECURITY.md)).
+- Escalation: Admin signer 1 -> Admin signer 2 -> Admin signer 3 (2-of-3 required for on-chain admin actions).
+- Channel: private ops/security channel + GitHub security advisory for sensitive reports; public status updates via GitHub issue/discussion after containment.
+- For every SEV-1/SEV-2, record: incident owner, start time (UTC), contract/network, tx hashes, and decisions.
+
+### Per-severity runbook
+
+**SEV-1 (pause / contain)**
+1. Confirm impact and collect evidence (tx hash, function, contract, network).
+2. If exploit/active harm: propose+execute pause using 2-of-3 multisig (see admin steps above).
+3. Freeze deployments; notify maintainers/signers.
+4. If bad upgrade, follow [../rollback-runbook.md](../rollback-runbook.md).
+5. Publish initial status update (no exploit details that increase risk).
+6. Post-incident: verify state, unpause only after fix/rollback verified, write postmortem.
+
+**SEV-2 (mitigate)**
+1. Reproduce and scope blast radius.
+2. Pause only if user funds/state at risk.
+3. Apply fix/rollback/hotfix via normal reviewed PR + deploy controls.
+4. Verify with smoke tests and /readyz/indexer checks.
+
+**SEV-3/SEV-4**
+1. Open/label issue, assign owner, schedule fix.
+2. No emergency on-chain action unless risk escalates.
+
+### Tabletop exercise record (template)
+
+Run at least quarterly and before mainnet releases.
+
+| Date (UTC) | Scenario | Participants | Trigger | Actions rehearsed | Gaps found | Follow-up issue |
+|---|---|---|---|---|---|---|
+| YYYY-MM-DD | Malicious/failed upgrade | Admin signer(s), maintainer(s), ops | failed post-upgrade smoke test | pause, comms, rollback proposal/execute, verify, unpause | <fill> | #<id> |
+
+Minimum tabletop pass criteria: team can locate runbooks, produce comms, identify 2-of-3 signers, and execute rollback decision tree within 15 minutes.

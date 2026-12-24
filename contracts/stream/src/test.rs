@@ -71,6 +71,81 @@ fn make_stream_params(env: &Env, token: &Address, count: u32) -> soroban_sdk::Ve
     params
 }
 
+/// TEST-43: a full 50-stream batch succeeds and returns IDs in parameter order.
+#[test]
+fn test_create_streams_batch_full_50_returns_ordered_ids() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let params = make_stream_params(&env, &token_id, 50);
+    let ids = client.create_streams_batch(&employer, &params);
+
+    assert_eq!(ids.len(), 50);
+    assert_eq!(client.stream_count(), 50);
+    for i in 0..50u32 {
+        let id = ids.get(i).unwrap();
+        assert_eq!(id, u64::from(i) + 1, "ids must be sequential in param order");
+        let stream = client.get_stream(&id);
+        assert_eq!(stream.employee, params.get(i).unwrap().employee);
+        assert_eq!(stream.deposit, 100);
+    }
+}
+
+/// TEST-43: a failing entry surfaces its zero-based index in the panic message.
+#[test]
+#[should_panic(expected = "stream[7]: E002")]
+fn test_create_streams_batch_failure_surfaces_stream_index() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    // Entry 7 has a zero deposit, which trips the per-stream deposit check.
+    let mut bad = params.get(7).unwrap();
+    bad.deposit = 0;
+    params.set(7, bad);
+
+    client.create_streams_batch(&employer, &params);
+}
+
+/// TEST-43: a failing entry aborts the whole batch (no partial state, no transfer).
+#[test]
+fn test_create_streams_batch_is_atomic_on_failure() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let mut params = make_stream_params(&env, &token_id, 50);
+    let mut bad = params.get(49).unwrap();
+    bad.deposit = 0;
+    params.set(49, bad);
+
+    let balance_before = token.balance(&employer);
+    let result = client.try_create_streams_batch(&employer, &params);
+    assert!(result.is_err(), "batch with an invalid entry must fail");
+
+    assert_eq!(client.stream_count(), 0, "no stream may be persisted");
+    assert_eq!(
+        token.balance(&employer),
+        balance_before,
+        "no tokens may be escrowed on a failed batch"
+    );
+}
+
 /// SC-61: batch creation must honor each stream's low_balance_threshold.
 #[test]
 fn test_create_streams_batch_honors_per_stream_low_balance_threshold() {
@@ -229,6 +304,48 @@ fn test_linear_vest_cliff_delays_claimability() {
 }
 
 #[test]
+fn test_linear_vest_full_lifecycle_snapshot() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_linear_vest(&employer, &employee, &token_id, &100_000, &100, &Some(20));
+
+    // Before cliff: nothing claimable.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 19);
+    assert_eq!(client.claimable(&stream_id), 0);
+
+    // At cliff: accrual from start_time is released.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 1);
+    assert_eq!(client.claimable(&stream_id), 20_000);
+
+    // Withdraw at cliff.
+    let withdrawn = client.withdraw(&employee, &stream_id);
+    assert_eq!(withdrawn, 20_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 20_000);
+
+    // Pause mid-vest, then resume: pause time shifts the vest end.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 30);
+    client.pause_stream(&employer, &stream_id, &None);
+    env.ledger().with_mut(|ledger| ledger.timestamp += 25);
+    client.resume_stream(&employer, &stream_id);
+
+    // Accrual resumes from the pause point.
+    env.ledger().with_mut(|ledger| ledger.timestamp += 10);
+    assert_eq!(client.claimable(&stream_id), 10_000);
+
+    // Cancel and settle the remainder.
+    client.cancel_stream(&employer, &stream_id, &None);
+    let s = client.get_stream(&stream_id);
+    assert_eq!(s.status, StreamStatus::Cancelled);
+    assert_eq!(s.withdrawn, 30_000);
+}
+
+#[test]
 fn test_cancel_linear_vest_refunds_unvested_grant() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
@@ -330,6 +447,42 @@ fn test_protocol_fee_disabled_locks_full_deposit_and_transfers_nothing() {
 
     // The public fee-config query reports the fee as disabled.
     assert!(client.get_protocol_fee_config().is_none());
+}
+
+/// SEC-43 (#589): the 100 bps cap is enforced at the boundary, cannot be
+/// bypassed by batch creation, and is reflected by the fee-config query.
+#[test]
+fn test_protocol_fee_cap_enforced_and_batch_respects_cap() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+
+    client.initialize(&admin);
+
+    // 100 bps is the inclusive cap and is accepted.
+    client.set_protocol_fee(&admin, &0, &100, &treasury);
+    assert_eq!(client.get_protocol_fee(), (100, Some(treasury.clone())));
+
+    // Anything above the cap is rejected and leaves the stored fee untouched.
+    let res = client.try_set_protocol_fee(&admin, &1, &101, &treasury);
+    assert_eq!(res, Err(Ok(Error::InvalidProtocolFee)));
+    assert_eq!(client.get_protocol_fee(), (100, Some(treasury.clone())));
+
+    // Batch creation applies the capped fee to every stream: 1% of 100_000.
+    let gross: i128 = 100_000;
+    let expected_fee: i128 = 1_000;
+    let ids = client.create_streams_batch(
+        &employer,
+        &vec![&env, (employee.clone(), token_id.clone(), gross, 10u64, 0u64)],
+    );
+    assert_eq!(ids.len(), 1);
+    let stream = client.get_stream(&ids.get(0).unwrap());
+    assert_eq!(stream.deposit, gross - expected_fee);
+    assert_eq!(token.balance(&treasury), expected_fee);
 }
 
 #[test]
@@ -2533,6 +2686,94 @@ fn test_withdraw_all_caps_at_batch_limit_and_reports_remaining() {
     assert_eq!(remaining3, 0);
 }
 
+/// SC-58 / TEST-42: withdraw_all over 50+ streams with mixed statuses.
+/// Eligible (Active) streams are withdrawn; Cancelled and Paused streams are
+/// skipped, and the batch cap still bounds the work per call.
+#[test]
+fn test_withdraw_all_mixed_status_over_50_streams() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    // 60 streams: every third is cancelled, every third (offset 1) is paused,
+    // the rest stay Active. All have rate 1/s.
+    let mut active_ids = soroban_sdk::Vec::new(&env);
+    let mut cancelled_ids = soroban_sdk::Vec::new(&env);
+    let mut paused_ids = soroban_sdk::Vec::new(&env);
+    for i in 0..60u32 {
+        let id = client.create_stream(
+            &employer,
+            &employee,
+            &token_id,
+            &10_000,
+            &1,
+            &0,
+            &None,
+            &None,
+        );
+        if i % 3 == 0 {
+            cancelled_ids.push_back(id);
+        } else if i % 3 == 1 {
+            paused_ids.push_back(id);
+        } else {
+            active_ids.push_back(id);
+        }
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Cancel and pause after 50s of accrual so those streams hold claimable
+    // tokens that must NOT be paid out by withdraw_all.
+    for id in cancelled_ids.iter() {
+        client.cancel_stream(&employer, &id);
+    }
+    for id in paused_ids.iter() {
+        client.pause_stream(&employer, &id, &None);
+    }
+
+    env.ledger().with_mut(|l| l.timestamp += 50);
+
+    // Drain in batches until nothing remains.
+    let mut total_withdrawn = 0u32;
+    let mut rounds = 0u32;
+    loop {
+        let (amounts, remaining) = client.withdraw_all(&employee);
+        assert!(amounts.len() <= 50, "batch cap must be respected");
+        for amount in amounts.iter() {
+            assert_eq!(amount, 100, "each active stream yields 100s * 1/s");
+        }
+        total_withdrawn += amounts.len();
+        rounds += 1;
+        if remaining == 0 {
+            break;
+        }
+        assert!(rounds < 10, "withdraw_all must converge");
+    }
+
+    // 20 active streams (i % 3 == 2) are eligible; 40 are skipped.
+    assert_eq!(active_ids.len(), 20);
+    assert_eq!(total_withdrawn, 20, "only active streams are withdrawn");
+
+    for id in active_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 100, "active stream must be fully withdrawn");
+        assert_eq!(client.claimable(&id), 0);
+    }
+    for id in cancelled_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "cancelled stream must be skipped");
+    }
+    for id in paused_ids.iter() {
+        let s = client.get_stream(&id);
+        assert_eq!(s.withdrawn, 0, "paused stream must be skipped");
+    }
+}
+
 /// Partial claimable: some streams have tokens, some do not (e.g. one was
 /// just created with no elapsed time).
 #[test]
@@ -2967,6 +3208,60 @@ fn test_archived_stream_index_queries_still_correct() {
     assert_eq!(s.employer, employer);
 }
 
+// ---------------------------------------------------------------------------
+// TEST-46 (#561) – archive_stream wait-period boundary
+// ---------------------------------------------------------------------------
+
+/// Archiving a closed stream is rejected just before `ARCHIVE_WAIT_PERIOD`
+/// elapses and succeeds exactly at the boundary; the archived stream stays
+/// readable via `get_stream` and its persistent entry is removed.
+#[test]
+fn test_archive_stream_wait_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let stream_id = client.create_stream(&employer, &employee, &token_id, &500, &10, &0, &None, &None);
+
+    // Exhaust the stream so it becomes eligible for archival.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+    client.withdraw(&employee, &stream_id);
+    assert_eq!(client.get_stream(&stream_id).status, StreamStatus::Exhausted);
+
+    let ended_at = env.ledger().timestamp();
+    let wait = crate::storage::ARCHIVE_WAIT_PERIOD;
+
+    // One second before the wait period elapses: archiving must fail.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait - 1);
+    let res = client.try_archive_stream(&employer, &stream_id);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            crate::types::ERR_ARCHIVE_TOO_EARLY
+        )))
+    );
+
+    // Exactly at the boundary: archiving succeeds.
+    env.ledger().with_mut(|l| l.timestamp = ended_at + wait);
+    client.archive_stream(&employer, &stream_id);
+
+    // The archived stream is still readable via get_stream.
+    let archived = client.get_stream(&stream_id);
+    assert_eq!(archived.status, StreamStatus::Exhausted);
+    assert_eq!(archived.employer, employer);
+    assert_eq!(archived.employee, employee);
+
+    // The persistent entry has been removed; the data now lives in temporary storage.
+    let key = crate::types::DataKey::Stream(stream_id);
+    assert!(!env.storage().persistent().has(&key));
+    assert!(env.storage().temporary().has(&key));
+}
+
 #[test]
 fn test_stream_count_by_token_multiple_tokens_and_batch() {
     use crate::types::StreamParams;
@@ -3006,6 +3301,42 @@ fn test_stream_count_by_token_multiple_tokens_and_batch() {
 
     assert_eq!(client.stream_count_by_token(&token_a), 2);
     assert_eq!(client.stream_count_by_token(&token_b), 1);
+}
+
+/// TEST-48: after `transfer_receipt` the new holder can withdraw, the original
+/// holder's withdraw reverts with E016, and the employee index lists the new
+/// holder.
+#[test]
+fn test_transfer_receipt_then_withdraw_by_new_holder() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let new_holder = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let stream_id =
+        client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Accrue 100 seconds of earnings before the receipt changes hands.
+    env.ledger().with_mut(|l| l.timestamp += 100);
+
+    client.transfer_receipt(&employee, &new_holder, &stream_id);
+    assert_eq!(client.receipt_owner(&stream_id), new_holder);
+
+    // The employee index now points at the new holder.
+    assert!(client.stream_ids_by_employee(&new_holder).contains(stream_id));
+    assert_eq!(client.stream_count_by_employee(&new_holder), 1);
+
+    // The original holder can no longer withdraw (E016).
+    let original = client.try_withdraw(&employee, &stream_id);
+    assert!(original.is_err());
+
+    // The new holder withdraws successfully.
+    let withdrawn = client.withdraw(&new_holder, &stream_id);
+    assert_eq!(withdrawn, 1_000);
+    assert_eq!(client.get_stream(&stream_id).withdrawn, 1_000);
 }
 
 #[test]
@@ -4238,6 +4569,41 @@ fn test_settle_stream_transitions_to_exhausted() {
         .any(|(_, topics, _)| topics == status_topics));
 }
 
+/// SC-73 regression: settling a fully-streamed stream at stop_time must credit
+/// `withdrawn` exactly once (== deposit), never double-count, and must not
+/// transfer more than the deposit to the recipient.
+#[test]
+fn test_settle_stream_no_double_count() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let now = env.ledger().timestamp();
+    let stop = now + 50;
+    // 500 tokens at 10/s over 50s → the whole deposit is streamed by stop_time.
+    let id = client.create_stream(&employer, &employee, &token_id, &500, &10, &stop, &None, &None);
+
+    // Settle exactly at stop_time: claimable == deposit == 500.
+    env.ledger().with_mut(|l| l.timestamp = stop);
+    client.settle_stream(&id);
+
+    let stream = client.get_stream(&id);
+    assert_eq!(stream.status, StreamStatus::Exhausted);
+    // SC-73: withdrawn must equal the deposit, not 2x the deposit.
+    assert_eq!(stream.withdrawn, 500);
+    assert_eq!(stream.withdrawn, stream.deposit);
+
+    // No extra transfer: recipient holds exactly the deposit, contract holds 0.
+    let token = paystream_token::TokenContractClient::new(&env, &token_id);
+    assert_eq!(token.balance(&employee), 500);
+    assert_eq!(token.balance(&client.address), 0);
+}
+
 /// settle_stream must panic if stop_time has not yet been reached.
 #[test]
 #[should_panic(expected = "stop_time not reached")]
@@ -4498,6 +4864,83 @@ fn test_expire_streams_batch_summary_event() {
             .iter()
             .any(|(_, topics, _)| *topics == expired_topics(id)));
     }
+}
+
+/// Issue #560 – expire_streams grace-period boundary.
+///
+/// Eligibility requires `now > stop_time + GRACE_PERIOD`, so a stream is still
+/// skipped at exactly `stop_time + GRACE_PERIOD` and expires one second later.
+#[test]
+fn test_expire_streams_grace_period_boundary() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    let stop_time: u64 = 1_000_100;
+    let id = client.create_stream(&employer, &employee, &token_id, &100, &1, &stop_time, &None, &None);
+
+    // Clear claimable so only the grace-period boundary decides eligibility.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + 1);
+    client.withdraw(&employee, &id);
+
+    // Exactly at stop_time + GRACE_PERIOD: not yet eligible, no state mutation.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD);
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id);
+    client.expire_streams(&admin, &0, &ids);
+    assert_eq!(client.admin_nonce(), 1);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Active);
+
+    // One second past the grace period: eligible and transitioned to Exhausted.
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+    client.expire_streams(&admin, &1, &ids);
+    assert_eq!(client.admin_nonce(), 2);
+    assert_eq!(client.get_stream(&id).status, StreamStatus::Exhausted);
+}
+
+/// expire_streams skips active-only streams (no stop_time) and streams with
+/// claimable > 0, leaving their state untouched.
+#[test]
+fn test_expire_streams_skips_active_only_and_claimable() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    // Active-only stream: no stop_time, so it can never expire.
+    let id_active_only = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &0, &None, &None);
+
+    // Stream with claimable > 0 at expiry time (never withdrawn).
+    let stop_time: u64 = 1_000_100;
+    let id_claimable = client.create_stream(&employer, &employee, &token_id, &10_000, &1, &stop_time, &None, &None);
+
+    env.ledger().with_mut(|l| l.timestamp = stop_time + crate::GRACE_PERIOD + 1);
+
+    let mut ids = soroban_sdk::Vec::new(&env);
+    ids.push_back(id_active_only);
+    ids.push_back(id_claimable);
+    client.expire_streams(&admin, &0, &ids);
+
+    // Nonce is consumed even though every stream was skipped.
+    assert_eq!(client.admin_nonce(), 1);
+
+    // No state mutation on skip.
+    let s_active_only = client.get_stream(&id_active_only);
+    assert_eq!(s_active_only.status, StreamStatus::Active);
+    assert_eq!(s_active_only.stop_time, 0);
+
+    let s_claimable = client.get_stream(&id_claimable);
+    assert_eq!(s_claimable.status, StreamStatus::Active);
+    assert_eq!(s_claimable.stop_time, stop_time);
 }
 
 /// expire_streams with still-claimable tokens skips that stream.
@@ -5633,6 +6076,72 @@ fn test_auto_topup_skipped_when_allowance_insufficient() {
 }
 
 // -----------------------------------------------------------------------
+// TEST-49 (#564): auto-topup cap boundary and max_total clamping
+// -----------------------------------------------------------------------
+
+/// When the remaining cap (max_total - total_topped_up) is smaller than
+/// topup_amount, the top-up is clamped to the remaining cap and the emitted
+/// event reports the clamped amount and the final cumulative total.
+#[test]
+fn test_auto_topup_clamped_to_remaining_max_total() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{symbol_short, vec, IntoVal, Val, Vec as SdkVec};
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    // deposit=1_000, rate=10/s
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &10, &0, &None, &None);
+    // trigger=500, topup=400, max_total=500 → second top-up clamps to 100
+    client.set_auto_topup(&employer, &id, &500, &400, &500);
+
+    // First withdraw: 60s → withdrawn=600 → remaining=400 < 500 → top up 400
+    env.ledger().with_mut(|l| l.timestamp += 60);
+    client.withdraw(&employee, &id);
+    let config = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config.total_topped_up, 400, "first top-up should be 400");
+
+    // Second withdraw: remaining drops below trigger again → clamped to 100
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config2 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(
+        config2.total_topped_up, 500,
+        "total_topped_up must stop at max_total"
+    );
+
+    // The last auto_topped_up event must report amount=100, total=500
+    let events = crate::test::all_events(&env);
+    let at_events: std::vec::Vec<Val> = events
+        .iter()
+        .filter(|(_, topics, _): &(_, SdkVec<Val>, Val)| {
+            *topics
+                == vec![
+                    &env,
+                    symbol_short!("v1").into_val(&env),
+                    symbol_short!("at_up").into_val(&env),
+                    id.into_val(&env),
+                ]
+        })
+        .map(|(_, _, data)| data)
+        .collect::<std::vec::Vec<Val>>();
+    assert_eq!(at_events.len(), 2, "expected 2 auto_topped_up events");
+    let (ev_amount, ev_total): (i128, i128) = at_events[1].into_val(&env);
+    assert_eq!(ev_amount, 100, "clamped top-up amount mismatch");
+    assert_eq!(ev_total, 500, "cumulative total mismatch");
+
+    // Third withdraw: cap fully exhausted → no further top-up
+    env.ledger().with_mut(|l| l.timestamp += 40);
+    client.withdraw(&employee, &id);
+    let config3 = client.get_auto_topup_config(&id).unwrap();
+    assert_eq!(config3.total_topped_up, 500, "cap must not be exceeded");
+}
+
+// -----------------------------------------------------------------------
 // auto_topped_up event carries correct amount and cumulative total
 // -----------------------------------------------------------------------
 
@@ -6077,6 +6586,35 @@ fn test_transfer_stream_happy_path() {
     assert!(client.streams_by_employer(&new_employer).contains(id));
 }
 
+/// SC-76: transfer_stream updates the EmployerStreams index for the old and
+/// new employer while leaving the token and timestamp indexes unchanged.
+#[test]
+fn test_transfer_stream_index_updates() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let new_employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &10_000, &10, &0, &None, &None);
+
+    // Snapshot the token and timestamp indexes before the transfer.
+    let token_index_before = client.get_streams_by_token(&token_id);
+    let timestamp_index_before = client.get_streams_by_timestamp();
+
+    client.transfer_stream(&employer, &id, &new_employer);
+
+    // Old employer no longer lists the stream; new employer does.
+    assert!(!client.streams_by_employer(&employer).contains(id));
+    assert!(client.streams_by_employer(&new_employer).contains(id));
+
+    // Token and timestamp indexes are unchanged by the transfer.
+    assert_eq!(client.get_streams_by_token(&token_id), token_index_before);
+    assert_eq!(client.get_streams_by_timestamp(), timestamp_index_before);
+}
+
 /// Transfer works on a Paused stream.
 #[test]
 fn test_transfer_stream_paused_succeeds() {
@@ -6218,6 +6756,116 @@ fn test_transfer_stream_linear_vest_indexes_consistent() {
     assert!(client
         .streams_by_employer_paginated(&employer, &None, &50)
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// TEST-40 (#555): snapshot tests for split-stream beneficiary distribution
+// math. Each test creates a split stream, withdraws, and asserts that the
+// per-beneficiary payouts reconcile exactly to the withdrawn amount.
+// ---------------------------------------------------------------------------
+
+/// Build a split stream with the given basis-point shares and withdraw `amount`
+/// worth of accrual, returning the per-beneficiary token balances.
+fn split_withdraw_balances(shares: &[u32], amount: i128) -> std::vec::Vec<i128> {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, employer, token_id, _admin) = setup(&env);
+    let token = token::Client::new(&env, &token_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut addrs = std::vec::Vec::new();
+    for (i, bp) in shares.iter().enumerate() {
+        let addr = Address::generate(&env);
+        beneficiaries.push_back(SplitBeneficiary {
+            address: addr.clone(),
+            basis_points: *bp,
+        });
+        addrs.push(addr);
+        let _ = i;
+    }
+
+    // rate = amount per second, so withdrawing after 1 second yields `amount`.
+    let id = client.create_split_stream(
+        &employer,
+        &token_id,
+        &amount,
+        &amount,
+        &0,
+        &beneficiaries,
+        &None,
+    );
+
+    env.ledger().with_mut(|l| l.timestamp += 1);
+    client.withdraw(&id);
+
+    let mut out = std::vec::Vec::new();
+    for addr in addrs.iter() {
+        out.push(token.balance(addr));
+    }
+    out
+}
+
+/// Assert the per-beneficiary payouts sum to the withdrawn amount and that
+/// each payout is the floor of `amount * bp / 10000` (remainder stays in the
+/// contract, never over-paid).
+fn assert_split_reconciles(shares: &[u32], amount: i128) {
+    let balances = split_withdraw_balances(shares, amount);
+    let mut total: i128 = 0;
+    for (i, bp) in shares.iter().enumerate() {
+        let expected = amount * (*bp as i128) / 10_000;
+        assert_eq!(balances[i], expected, "beneficiary {i} payout mismatch");
+        total += balances[i];
+    }
+    assert!(
+        total <= amount,
+        "payouts {total} must not exceed withdrawn {amount}"
+    );
+    // Rounding dust is bounded by the number of beneficiaries.
+    assert!(
+        amount - total < shares.len() as i128,
+        "rounding dust too large: {}",
+        amount - total
+    );
+}
+
+#[test]
+fn test_split_withdraw_two_beneficiaries_snapshot() {
+    // 50/50 split of an even amount reconciles exactly.
+    assert_split_reconciles(&[5_000, 5_000], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_three_beneficiaries_snapshot() {
+    // 33.33/33.33/33.34 split.
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_twenty_beneficiaries_snapshot() {
+    // 20 equal 5% shares.
+    let shares = [500u32; 20];
+    assert_split_reconciles(&shares, 1_000_000);
+}
+
+#[test]
+fn test_split_withdraw_odd_basis_points_rounding_snapshot() {
+    // Odd basis points that do not divide evenly: 1/9999 and 3333/3333/3334.
+    assert_split_reconciles(&[1, 9_999], 1);
+    assert_split_reconciles(&[3_333, 3_333, 3_334], 7);
+    assert_split_reconciles(&[1, 1, 1, 9_997], 3);
+}
+
+#[test]
+fn test_split_withdraw_rounding_dust_reconciles_snapshot() {
+    // 3-way split of 1 token: floors to 0/0/0, dust of 1 stays in contract.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 1);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 2 tokens: floors to 0/0/0, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 2);
+    assert_eq!(balances, std::vec![0, 0, 0]);
+    // 3-way split of 3 tokens: floors to 0/0/1, dust of 2.
+    let balances = split_withdraw_balances(&[3_333, 3_333, 3_334], 3);
+    assert_eq!(balances, std::vec![0, 0, 1]);
 }
 
 /// Transferring a split stream leaves the beneficiary employee indexes intact
@@ -8720,4 +9368,279 @@ fn test_set_max_deposit_non_admin_rejected() {
 
     let attacker = Address::generate(&env2);
     client2.set_max_deposit(&attacker, &0, &1_000);
+}
+
+// ---------------------------------------------------------------------------
+// SC-104 (#472) – re-entrancy guard for maybe_auto_topup
+// ---------------------------------------------------------------------------
+
+/// Malicious token that attempts to re-enter `maybe_auto_topup` (and `top_up`)
+/// from inside its `transfer_from` hook. The contract must reject the nested
+/// call and leave the stream accounting untouched (no double-counting).
+#[test]
+fn test_maybe_auto_topup_reentrant_token_is_rejected_and_state_intact() {
+    use crate::storage::save_stream;
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    #[contracttype]
+    enum ReentryKind {
+        AutoTopup,
+        TopUp,
+    }
+
+    #[contract]
+    struct ReentrantToken;
+
+    #[contractimpl]
+    impl ReentrantToken {
+        pub fn initialize(env: Env, admin: Address) {
+            env.storage().instance().set(&0u32, &admin);
+            env.storage().instance().set(&1u32, &1_000_000_000i128);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage().persistent().get(&(2u32, id)).unwrap_or(0)
+        }
+
+        pub fn approve(env: Env, _from: Address, _spender: Address, _amount: i128, _exp: u32) {}
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            let fb: i128 = env.storage().persistent().get(&(2u32, from.clone())).unwrap_or(0);
+            let tb: i128 = env.storage().persistent().get(&(2u32, to.clone())).unwrap_or(0);
+            env.storage().persistent().set(&(2u32, from), &(fb - amount));
+            env.storage().persistent().set(&(2u32, to), &(tb + amount));
+        }
+
+        pub fn transfer_from(env: Env, _spender: Address, from: Address, to: Address, amount: i128) {
+            let fb: i128 = env.storage().persistent().get(&(2u32, from.clone())).unwrap_or(0);
+            let tb: i128 = env.storage().persistent().get(&(2u32, to.clone())).unwrap_or(0);
+            env.storage().persistent().set(&(2u32, from), &(fb - amount));
+            env.storage().persistent().set(&(2u32, to), &(tb + amount));
+
+            // Re-enter the stream contract from inside the token hook.
+            let target: Address = env.storage().instance().get(&3u32).unwrap();
+            let stream_id: u64 = env.storage().instance().get(&4u32).unwrap();
+            let employer: Address = env.storage().instance().get(&5u32).unwrap();
+            let kind: ReentryKind = env.storage().instance().get(&6u32).unwrap();
+            let client = StreamContractClient::new(&env, &target);
+            match kind {
+                ReentryKind::AutoTopup => {
+                    let _ = client.try_maybe_auto_topup(&stream_id);
+                }
+                ReentryKind::TopUp => {
+                    let _ = client.try_top_up(&employer, &stream_id, &100, &None);
+                }
+            }
+        }
+    }
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(StreamContract, ());
+    let client = StreamContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+
+    let token_id = env.register(ReentrantToken, ());
+    let token = ReentrantTokenClient::new(&env, &token_id);
+    token.initialize(&employer);
+    token.transfer(&employer, &employer, &1_000_000);
+
+    client.initialize(&admin);
+    client.set_min_deposit(&admin, &0, &100);
+
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+    assert_eq!(client.get_stream(&id).deposit, 1_000);
+
+    // Configure the token to re-enter `maybe_auto_topup` during transfer_from.
+    env.as_contract(&token_id, || {
+        env.storage().instance().set(&3u32, &contract_id);
+        env.storage().instance().set(&4u32, &id);
+        env.storage().instance().set(&5u32, &employer);
+        env.storage().instance().set(&6u32, &ReentryKind::AutoTopup);
+    });
+
+    // Arm auto top-up on the stream.
+    env.as_contract(&contract_id, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.auto_topup = Some(AutoTopupConfig {
+            threshold: 900,
+            topup_amount: 500,
+            max_topups: 10,
+            enabled: true,
+        });
+        save_stream(&env, &stream);
+    });
+
+    // Drain the stream balance below the threshold so maybe_auto_topup fires.
+    env.as_contract(&contract_id, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.withdrawn = 200;
+        save_stream(&env, &stream);
+    });
+
+    let before = client.get_stream(&id);
+    let _ = client.try_maybe_auto_topup(&id);
+    let after = client.get_stream(&id);
+
+    // The nested call must not have double-counted the top-up.
+    assert_eq!(
+        after.deposit,
+        before.deposit + 500,
+        "exactly one top-up must be applied despite re-entry"
+    );
+    assert_eq!(after.withdrawn, before.withdrawn);
+    assert!(after.withdrawn <= after.deposit);
+}
+
+// ---------------------------------------------------------------------------
+// SC-105 (#473) – invariant: withdrawn <= deposit
+// ---------------------------------------------------------------------------
+
+/// Deliberately corrupt a stream so `withdrawn > deposit`; the invariant check
+/// must fail loudly rather than silently continuing.
+#[test]
+#[should_panic]
+fn test_withdrawn_exceeds_deposit_invariant_fails_loudly() {
+    use crate::storage::save_stream;
+
+// SC-111 (#479) – update_stop_time enforces MAX_STOP_TIME_OFFSET
+// ---------------------------------------------------------------------------
+
+fn setup_stop_time_cap_stream() -> (Env, StreamContractClient<'static>, Address, u64) {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+
+    // Corrupt accounting: withdrawn > deposit.
+    env.as_contract(&client.address, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.withdrawn = stream.deposit + 1;
+        save_stream(&env, &stream);
+    });
+
+    // Any entrypoint that asserts the invariant must panic loudly.
+    let _ = client.withdraw(&employee, &id);
+}
+
+// ---------------------------------------------------------------------------
+// SC-106 (#474) – index consistency self-check
+// ---------------------------------------------------------------------------
+
+/// Corrupt the employer index so its length no longer matches stream_count;
+/// the consistency query must report the drift.
+#[test]
+fn test_index_consistency_reports_drift_on_corrupted_fixture() {
+    use crate::storage::save_stream;
+
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token_id = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    let id = client.create_stream(&employer, &employee, &token_id, &1_000, &1, &0, &None, &None);
+
+    // Baseline: consistent.
+    let report = client.check_index_consistency();
+    assert!(report.is_consistent, "fresh state must be consistent");
+
+    // Corrupt the employer index by removing the entry.
+    env.as_contract(&client.address, || {
+        let mut stream = crate::storage::load_stream(&env, id).unwrap();
+        stream.employer = Address::generate(&env);
+        save_stream(&env, &stream);
+    });
+
+    let report = client.check_index_consistency();
+    assert!(
+        !report.is_consistent,
+        "drift between index length and stream_count must be reported"
+    );
+}
+
+fn setup_stop_time_cap_stream() -> (Env, StreamClient<'_>, Address, u64) {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let token = setup_token(&env, &employer);
+
+    client.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    let id = client.create_stream(&employer, &employee, &token, &10_000, &10, &0, &None, &None);
+    (env, client, employer, id)
+}
+
+/// A new stop_time exactly at now + MAX_STOP_TIME_OFFSET is accepted.
+#[test]
+fn test_update_stop_time_at_cap_is_accepted() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    let stop_time = 1_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    client.update_stop_time(&employer, &id, &stop_time);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
+}
+
+/// One second past the cap is rejected with ERR_STOP_TIME_TOO_FAR (E030).
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_one_second_over_cap_is_rejected() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &(1_000 + crate::types::MAX_STOP_TIME_OFFSET + 1));
+}
+
+/// u64::MAX must be rejected without overflowing.
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_u64_max_is_rejected() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &u64::MAX);
+}
+
+/// The cap moves with the ledger clock: a value at the cap now is too far earlier.
+#[test]
+fn test_update_stop_time_cap_is_relative_to_current_time() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    env.ledger().with_mut(|l| l.timestamp = 5_000);
+    let stop_time = 5_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    client.update_stop_time(&employer, &id, &stop_time);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
+}
+
+/// 0 (indefinite) stays allowed.
+#[test]
+fn test_update_stop_time_zero_is_still_allowed() {
+    let (_env, client, employer, id) = setup_stop_time_cap_stream();
+    client.update_stop_time(&employer, &id, &0);
+    assert_eq!(client.get_stream(&id).stop_time, 0);
+}
+
+/// The batch variant applies the same cap, and a rejected entry reverts the batch.
+#[test]
+#[should_panic(expected = "E030")]
+fn test_update_stop_time_batch_over_cap_is_rejected() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    let updates = stop_time_updates(
+        &env,
+        &[(id, 1_000 + crate::types::MAX_STOP_TIME_OFFSET + 1)],
+    );
+    client.update_stop_time_batch(&employer, &updates);
+}
+
+/// The batch variant accepts entries exactly at the cap.
+#[test]
+fn test_update_stop_time_batch_at_cap_is_accepted() {
+    let (env, client, employer, id) = setup_stop_time_cap_stream();
+    let stop_time = 1_000 + crate::types::MAX_STOP_TIME_OFFSET;
+    let updates = stop_time_updates(&env, &[(id, stop_time)]);
+    client.update_stop_time_batch(&employer, &updates);
+    assert_eq!(client.get_stream(&id).stop_time, stop_time);
 }

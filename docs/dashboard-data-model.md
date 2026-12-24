@@ -89,6 +89,24 @@ One row per stream in the employer's stream table.
 
 **Polling read path:** for indexers and dashboards polling many streams, prefer `stream_summary(id)` over `get_stream(id)`. It returns a small struct with only `id`, `status`, `claimable`, `remaining`, and `rate` — cheaper to simulate and decode than the full `Stream`. Use `get_stream` only when fields outside the summary (e.g. `employee`, `token`, `start_time`) are needed.
 
+### Split-stream beneficiaries
+
+A split stream pays several beneficiaries instead of a single `employee`. The dashboard must not treat the first beneficiary as *the* employee: for split streams, render a beneficiaries list showing every beneficiary, their basis-point share, and their share of the currently claimable amount.
+
+| Field | Type | Definition | Source | Type of source |
+|---|---|---|---|---|
+| `beneficiaries` | `Vec<Beneficiary>` | All beneficiaries of the stream, in on-chain order | `get_beneficiaries(id)` | Direct |
+| `beneficiary.address` | `Address` | Beneficiary recipient | `Beneficiary.address` | Direct |
+| `beneficiary.basis_points` | `u32` | Share of each payout in basis points (1 bp = 0.01%; shares sum to 10 000) | `Beneficiary.basis_points` | Direct |
+| `beneficiary.share_pct` | `f64` | Human-readable share: `basis_points / 100` | Derived | Derived |
+| `beneficiary.claimable_share` | `i128` | This beneficiary's share of the stream's claimable amount | `claimable(id) * basis_points / 10000` | Derived |
+| `beneficiary.withdrawn_share` | `i128` | This beneficiary's share of the stream's withdrawn amount | `withdrawn * basis_points / 10000` | Derived |
+
+- **Fetching:** call `get_beneficiaries(id)` once per stream. A stream is a split stream when this returns more than one beneficiary (or when the stream was created via the split-stream entry point); for non-split streams the list is empty or a single entry with `basis_points = 10000`.
+- **Claimable share math:** each beneficiary's claimable share is derived client-side as `claimable * basis_points / 10000`, using integer arithmetic in the same order as the contract (multiply first, then divide, truncating toward zero) so the dashboard matches on-chain payouts exactly. The same formula applies to `withdrawn` for the withdrawn share. Because shares sum to 10 000, the per-beneficiary shares sum to the stream total (modulo per-beneficiary truncation, which the contract also applies).
+- **Withdraw:** `withdraw(id)` pays out each beneficiary's share according to the on-chain split logic; the dashboard does not need to issue per-beneficiary withdrawals. The `withdraw` event carries the total `amount` paid out, so per-beneficiary history is derived by applying each beneficiary's `basis_points` to the event amount.
+- **Visibility:** the beneficiaries view is only shown when the stream is a split stream. For single-beneficiary streams, keep the existing single-employee display and hide the beneficiaries list entirely.
+
 ---
 
 ## 3. Time-Series Data

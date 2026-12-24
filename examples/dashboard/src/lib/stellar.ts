@@ -123,12 +123,39 @@ export interface Stream {
   stream_type?: string;
 }
 
+/** One beneficiary of a split stream, with their basis-point share (of 10_000). */
+export interface SplitBeneficiary {
+  address: string;
+  basis_points: number;
+}
+
 /** A stream enriched with client-side values for the dashboard tables. */
 export interface StreamRow extends Stream {
   status_label: StreamStatus;
   type_label: StreamType;
   claimable: bigint;
   remaining: bigint;
+  /**
+   * Present only for split streams: every beneficiary with their basis-point
+   * share. Undefined for regular (single-beneficiary) streams.
+   */
+  split_beneficiaries?: SplitBeneficiary[];
+}
+
+/** Total basis points used for split shares (100%). */
+export const SPLIT_BPS_DENOMINATOR = 10_000n;
+
+/**
+ * Compute a beneficiary's share of a claimable amount using the same integer
+ * math as the on-chain split logic: floor(claimable * basis_points / 10_000).
+ */
+export function beneficiaryClaimableShare(
+  claimable: bigint,
+  basisPoints: number | bigint,
+): bigint {
+  const bps = BigInt(basisPoints);
+  if (bps <= 0n || claimable <= 0n) return 0n;
+  return (claimable * bps) / SPLIT_BPS_DENOMINATOR;
 }
 
 // The ScVal for a unit enum variant decodes to its name (e.g. "Active"); fall
@@ -150,11 +177,79 @@ function normalizeType(raw: unknown): StreamType {
   return (match as StreamType) || "Payroll";
 }
 
+/** Base fee (stroops) used when a simulation yields no resource fee. */
+const BASE_FEE = "100";
+
+/** Default multiplier applied to the simulated resource fee for congestion headroom. */
+export const DEFAULT_FEE_BUMP_MULTIPLIER = 1;
+
+/** Result of estimating the fee for a contract invocation. */
+export interface FeeEstimate {
+  /** Total fee in stroops (base fee + simulated resource fee, scaled by the bump). */
+  fee: string;
+  /** Base fee in stroops. */
+  baseFee: string;
+  /** Simulated resource fee in stroops (0 when unavailable). */
+  resourceFee: string;
+  /** Multiplier applied to the resource fee for congestion headroom. */
+  bumpMultiplier: number;
+}
+
+/** Thrown when the connected wallet's network does not match the configured one. */
+export class NetworkMismatchError extends Error {
+  constructor(
+    public readonly walletPassphrase: string | null,
+    public readonly expectedPassphrase: string = NETWORK_PASSPHRASE,
+  ) {
+    super(
+      `Wallet network mismatch: Freighter is on "${walletPassphrase ?? "unknown"}" but this app is configured for "${expectedPassphrase}". Switch networks in Freighter to continue.`,
+    );
+    this.name = "NetworkMismatchError";
+  }
+}
+
+/**
+ * Compare a wallet network passphrase against the configured network.
+ * Returns true only when both are non-empty and identical.
+ */
+export function isNetworkPassphraseMatch(
+  walletPassphrase: string | null | undefined,
+  expectedPassphrase: string = NETWORK_PASSPHRASE,
+): boolean {
+  if (!walletPassphrase || !expectedPassphrase) return false;
+  return walletPassphrase === expectedPassphrase;
+}
+
+/**
+ * Read the wallet's active network passphrase without prompting.
+ * Returns null when unavailable.
+ */
+export async function getWalletNetworkPassphrase(): Promise<string | null> {
+  try {
+    const { networkPassphrase, error } = await getNetwork();
+    if (error || !networkPassphrase) return null;
+    return networkPassphrase;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Assert the wallet is on the configured network, throwing a
+ * NetworkMismatchError with a clear message when it is not.
+ */
+export async function assertWalletNetwork(): Promise<void> {
+  const passphrase = await getWalletNetworkPassphrase();
+  if (!isNetworkPassphraseMatch(passphrase, NETWORK_PASSPHRASE)) {
+    throw new NetworkMismatchError(passphrase, NETWORK_PASSPHRASE);
+  }
+}
+
 /** Read-only contract call, simulated with the connected account as source. */
 async function read(publicKey: string, method: string, ...args: xdr.ScVal[]) {
   const account = await server.getAccount(publicKey);
   const tx = new TransactionBuilder(account, {
-    fee: "100",
+    fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(stream().call(method, ...args))
@@ -166,22 +261,77 @@ async function read(publicKey: string, method: string, ...args: xdr.ScVal[]) {
 }
 
 /**
- * Sign and submit a state-changing call through Freighter. Builds the
- * transaction, simulates it to attach the Soroban auth footprint, asks
- * Freighter to sign, then submits the signed envelope and waits for success.
+ * Build an unsigned transaction for a contract call, simulate it, and derive
+ * an estimated fee from the simulation's resource metrics. Throws a clear
+ * error when simulation fails so the UI can surface the reason.
  */
-async function invoke(method: string, ...args: xdr.ScVal[]) {
-  const { address } = await getAddress();
-  const account = await server.getAccount(address);
+async function buildAndEstimate(
+  publicKey: string,
+  method: string,
+  args: xdr.ScVal[],
+  bumpMultiplier = DEFAULT_FEE_BUMP_MULTIPLIER,
+): Promise<{ tx: ReturnType<TransactionBuilder["build"]>; estimate: FeeEstimate }> {
+  const account = await server.getAccount(publicKey);
   const tx = new TransactionBuilder(account, {
-    fee: "100",
+    fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(stream().call(method, ...args))
     .setTimeout(30)
     .build();
 
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Fee simulation failed: ${sim.error}`);
+  }
+
+  const resourceFee = BigInt(sim.minResourceFee ?? "0");
+  const multiplier = Math.max(1, bumpMultiplier);
+  const scaledResourceFee = resourceFee * BigInt(Math.ceil(multiplier * 100)) / 100n;
+  const totalFee = BigInt(BASE_FEE) + scaledResourceFee;
+
+  return {
+    tx,
+    estimate: {
+      fee: totalFee.toString(),
+      baseFee: BASE_FEE,
+      resourceFee: resourceFee.toString(),
+      bumpMultiplier: multiplier,
+    },
+  };
+}
+
+/**
+ * Estimate the fee (in stroops) for a contract invocation without signing.
+ * Useful for showing the user an estimated cost before they sign.
+ */
+export async function estimateInvokeFee(
+  method: string,
+  args: xdr.ScVal[] = [],
+  bumpMultiplier = DEFAULT_FEE_BUMP_MULTIPLIER,
+): Promise<FeeEstimate> {
+  const { address } = await getAddress();
+  const { estimate } = await buildAndEstimate(address, method, args, bumpMultiplier);
+  return estimate;
+}
+
+/**
+ * Sign and submit a state-changing call through Freighter. Verifies the wallet
+ * network, builds the transaction, simulates it to attach the Soroban auth
+ * footprint and estimate the fee, asks Freighter to sign, then submits the
+ * signed envelope and waits for success.
+ */
+async function invoke(
+  method: string,
+  ...args: xdr.ScVal[]
+): Promise<unknown> {
+  await assertWalletNetwork();
+  const { address } = await getAddress();
+  const { tx, estimate } = await buildAndEstimate(address, method, args);
+
   const prepared = await server.prepareTransaction(tx);
+  // Apply the estimated fee (with congestion headroom) to the prepared tx.
+  prepared.setFee(estimate.fee);
   const { signedTxXdr } = await signTransaction(prepared.toXDR(), {
     networkPassphrase: NETWORK_PASSPHRASE,
   });
@@ -228,6 +378,52 @@ export async function loadEmployeeStreams(employee: string): Promise<StreamRow[]
   return hydrate(employee, ids);
 }
 
+/**
+ * Fetch the beneficiaries of a split stream (address + basis points).
+ * Returns an empty array when the stream is not a split stream or the
+ * contract has no split configuration for it.
+ */
+export async function loadSplitBeneficiaries(
+  source: string,
+  streamId: bigint,
+): Promise<SplitBeneficiary[]> {
+  let raw: unknown;
+  try {
+    raw = await read(source, "get_split_beneficiaries", u64(streamId));
+  } catch {
+    // Contract has no split beneficiary entrypoint / no split config.
+    return [];
+  }
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry): SplitBeneficiary | null => {
+      if (Array.isArray(entry)) {
+        const [address, bps] = entry as [unknown, unknown];
+        if (typeof address !== "string") return null;
+        return { address, basis_points: Number(bps ?? 0) };
+      }
+      if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        const address = (obj.address ?? obj.beneficiary ?? obj.employee) as unknown;
+        const bps = (obj.basis_points ?? obj.bps ?? obj.share) as unknown;
+        if (typeof address !== "string") return null;
+        return { address, basis_points: Number(bps ?? 0) };
+      }
+      return null;
+    })
+    .filter((b): b is SplitBeneficiary => b !== null);
+}
+
+// A stream is treated as a split stream when the contract reports more than
+// one beneficiary for it.
+async function loadSplitForStream(
+  source: string,
+  streamId: bigint,
+): Promise<SplitBeneficiary[] | undefined> {
+  const beneficiaries = await loadSplitBeneficiaries(source, streamId);
+  return beneficiaries.length > 1 ? beneficiaries : undefined;
+}
+
 // Shared read path: get_streams_batch (chunks of 50) + claimable_batch, then
 // derive remaining = deposit − withdrawn − claimable per the data model.
 async function hydrate(source: string, ids: bigint[]): Promise<StreamRow[]> {
@@ -244,16 +440,21 @@ async function hydrate(source: string, ids: bigint[]): Promise<StreamRow[]> {
       "claimable_batch",
       scVec(chunk.map((id) => u64(id))),
     )) as bigint[];
+    const splits = await Promise.all(
+      chunk.map((id) => loadSplitForStream(source, id)),
+    );
     streams.forEach((s, j) => {
       const status_label = normalizeStatus(s.status);
       const type_label = normalizeType(s.stream_type);
       const claimable = status_label === "Active" ? claimables[j] : 0n;
+      const split_beneficiaries = splits[j];
       rows.push({
         ...s,
         status_label,
         type_label,
         claimable,
         remaining: s.deposit - s.withdrawn - claimable,
+        ...(split_beneficiaries ? { split_beneficiaries } : {}),
       });
     });
   }
@@ -332,7 +533,12 @@ export function burnRate(streams: StreamRow[]): bigint {
     .reduce((sum, s) => sum + s.rate_per_second, 0n);
 }
 
-/** Withdraw a single stream's claimable amount (employee signs). */
+/**
+ * Withdraw a single stream's claimable amount (beneficiary signs).
+ * For split streams the contract distributes the claimable amount across
+ * beneficiaries according to their basis-point shares, so this always calls
+ * the on-chain `withdraw` entrypoint rather than splitting client-side.
+ */
 export const withdraw = (employee: string, streamId: bigint) =>
   invoke("withdraw", addr(employee), u64(streamId));
 
@@ -476,6 +682,7 @@ export async function ensureConnected(): Promise<string> {
     if (!res.address) throw new Error("No account selected in Freighter");
   }
   const { address } = await getAddress();
+  await assertWalletNetwork();
   return address;
 }
 
@@ -501,13 +708,26 @@ export async function checkWalletConnection(): Promise<string | null> {
  * passphrase against the one this app is configured for.
  */
 export async function checkWalletNetwork(): Promise<boolean> {
-  try {
-    const { networkPassphrase, error } = await getNetwork();
-    if (error || !networkPassphrase) return false;
-    return networkPassphrase === NETWORK_PASSPHRASE;
-  } catch {
-    return false;
-  }
+  const passphrase = await getWalletNetworkPassphrase();
+  return isNetworkPassphraseMatch(passphrase, NETWORK_PASSPHRASE);
+}
+
+/**
+ * Non-prompting network status for UI banners: reports whether the wallet
+ * matches the configured network and, when it does not, the wallet's
+ * passphrase so the banner can explain the mismatch.
+ */
+export async function getWalletNetworkStatus(): Promise<{
+  matches: boolean;
+  walletPassphrase: string | null;
+  expectedPassphrase: string;
+}> {
+  const walletPassphrase = await getWalletNetworkPassphrase();
+  return {
+    matches: isNetworkPassphraseMatch(walletPassphrase, NETWORK_PASSPHRASE),
+    walletPassphrase,
+    expectedPassphrase: NETWORK_PASSPHRASE,
+  };
 }
 
 /** Format a base-unit amount for a 7-decimal Stellar asset. */

@@ -144,6 +144,70 @@ key material according to your key-management policy.
 
 ---
 
+## Worked Example — Rotating the Admin on Testnet
+
+The following is a complete, copy-pasteable walkthrough. Values are illustrative.
+
+```bash
+export NETWORK=testnet
+export CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM
+export OLD_ADMIN_KEY=old-admin
+export NEW_ADMIN_KEY=new-admin
+export OLD_ADMIN_ADDRESS=GOLDADMINADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+export NEW_ADMIN_ADDRESS=GNEWADMINADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+
+# 1. Read the current nonce (say it returns 7)
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" -- admin_nonce
+export CURRENT_NONCE=7
+
+# 2. Old admin proposes the new admin (consumes nonce 7)
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" \
+  --source "$OLD_ADMIN_KEY" -- propose_admin \
+  --new_admin "$NEW_ADMIN_ADDRESS" --nonce "$CURRENT_NONCE"
+
+# 3. Confirm the proposal is recorded
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" -- get_pending_admin
+# Expected: GNEWADMINADDRESS...
+
+# 4. New admin accepts with the SAME nonce (7)
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" \
+  --source "$NEW_ADMIN_KEY" -- accept_admin \
+  --new_admin "$NEW_ADMIN_ADDRESS" --nonce "$CURRENT_NONCE"
+
+# 5. Verify: pending admin cleared, nonce now 8, new admin works
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" -- get_pending_admin
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" -- admin_nonce
+# Expected: 8
+```
+
+Note that `accept_admin` does **not** consume a new nonce — it verifies the
+nonce stored by `propose_admin`. The next admin operation (e.g. a timelocked
+upgrade) must therefore use nonce `8`.
+
+### Timelocked upgrade after rotation
+
+Upgrades use the same nonce discipline plus a 48-hour time-lock:
+
+```bash
+# 1. Upload the new WASM and capture its hash
+export WASM_HASH=<32_BYTE_HEX_HASH>
+
+# 2. Propose the upgrade (consumes nonce 8)
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" \
+  --source "$NEW_ADMIN_KEY" -- propose_upgrade \
+  --new_wasm_hash "$WASM_HASH" --nonce 8
+
+# 3. Wait for the time-lock to expire (48h), then execute (consumes nonce 9)
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" \
+  --source "$NEW_ADMIN_KEY" -- execute_upgrade --nonce 9
+
+# 4. Confirm the new WASM is operational
+stellar contract invoke --network "$NETWORK" --id "$CONTRACT_ID" \
+  --source "$NEW_ADMIN_KEY" -- migrate --admin "$NEW_ADMIN_ADDRESS"
+```
+
+---
+
 ## Emergency Procedure — Old key compromised before transfer completes
 
 If you suspect the **old admin key is compromised** and have not yet completed

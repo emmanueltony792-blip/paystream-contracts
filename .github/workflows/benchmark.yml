@@ -5,16 +5,28 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: benchmark-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: write
 
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
-  # 10 % regression tolerance â€” fail if measured CPU instructions exceed
+  # 10 % regression tolerance — fail if measured CPU instructions exceed
   # baseline value by more than this factor.
   TOLERANCE: "1.10"
 
-jobs:
-  benchmark:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:benchmark:
     name: Gas regression check
     runs-on: ubuntu-latest
     # Required CI gate: a regression in any benchmark (including the 50-stream
@@ -73,7 +85,7 @@ jobs:
             --rpc-url http://localhost:8000/soroban/rpc 2>/dev/null || echo "")
 
           # If no local network available, fall back to cost-only mode on the WASM
-          # directly (no ledger state needed â€” stellar contract invoke --cost works
+          # directly (no ledger state needed — stellar contract invoke --cost works
           # on a synthetic environment).
           OUTPUT=$(stellar contract invoke \
             --wasm "$WASM" \
@@ -173,6 +185,7 @@ jobs:
       # Compare measured values against baseline with tolerance.
       # ---------------------------------------------------------------------------
       - name: Check regression against baseline
+        id: regression
         run: |
           set -e
 
@@ -188,6 +201,7 @@ jobs:
           withdraw_cpu     = int("${{ steps.bench_withdraw.outputs.withdraw_cpu }}"  or 0)
           withdraw_all_cpu = int("${{ steps.bench_withdraw_all.outputs.withdraw_all_50_cpu }}" or 0)
           claimable_cpu    = int("${{ steps.bench_claimable.outputs.claimable_cpu }}" or 0)
+          batch50_cpu      = int("${{ steps.bench_batch50.outputs.batch50_cpu }}" or 0)
 
           results = {
               "withdraw":  {"measured": withdraw_cpu,  "baseline": baseline["withdraw"]["cpu_instructions"]},
@@ -200,6 +214,7 @@ jobs:
           }
 
           failed = False
+          lines = ["| Benchmark | Measured | Baseline | Limit (10%) | Status |", "|---|---:|---:|---:|---|"]
           for fn, data in results.items():
               measured = data["measured"]
               base     = data["baseline"]
@@ -207,7 +222,13 @@ jobs:
               status   = "OK" if measured == 0 or measured <= limit else "FAIL"
               if status == "FAIL":
                   failed = True
+              lines.append(f"| {fn} | {measured:,} | {base:,} | {limit:,} | {status} |")
               print(f"[{status}] {fn}: measured={measured:,}  baseline={base:,}  limit={limit:,}  tolerance={tolerance}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### Benchmark comparison\n\n")
+              f.write("\n".join(lines))
+              f.write("\n")
 
           if failed:
               print("\nERROR: CPU instruction count exceeds baseline + 10% tolerance.")
@@ -229,6 +250,7 @@ jobs:
           withdraw_cpu     = int("${{ steps.bench_withdraw.outputs.withdraw_cpu }}"  or 0)
           withdraw_all_cpu = int("${{ steps.bench_withdraw_all.outputs.withdraw_all_50_cpu }}" or 0)
           claimable_cpu    = int("${{ steps.bench_claimable.outputs.claimable_cpu }}" or 0)
+          batch50_cpu      = int("${{ steps.bench_batch50.outputs.batch50_cpu }}" or 0)
 
           with open("benchmarks/baseline.json") as f:
               baseline = json.load(f)
@@ -262,3 +284,125 @@ jobs:
         with:
           name: benchmark-results
           path: benchmarks/results.json
+
+      - name: Open baseline refresh PR on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const baseline = JSON.parse(fs.readFileSync('benchmarks/baseline.json', 'utf8'));
+            const results = JSON.parse(fs.readFileSync('benchmarks/results.json', 'utf8'));
+            const tol = Number(process.env.TOLERANCE || '1.10');
+
+            const keys = [
+              ['withdraw', 'withdraw'],
+              ['withdraw_all_50_streams', 'withdraw_all_50_streams'],
+              ['claimable', 'claimable'],
+              ['create_streams_batch_50', 'create_streams_batch_50'],
+            ];
+
+            const updates = [];
+            for (const [k, label] of keys) {
+              const measured = results[k]?.measured_cpu_instructions || 0;
+              const base = baseline[k]?.cpu_instructions || 0;
+              if (measured <= 0 || base <= 0) continue;
+              const improved = measured < Math.floor(base * 0.95);
+              const regressed = measured > Math.floor(base * tol);
+              if (improved && !regressed) {
+                updates.push({ key: k, label, measured, base });
+                baseline[k].cpu_instructions = measured;
+                const note = baseline[k]._note || '';
+                if (!/Auto-updated baseline/.test(note)) {
+                  baseline[k]._note = (note ? note + ' ' : '') + `Auto-updated baseline candidate from main (${context.sha.slice(0,7)}).`;
+                }
+              }
+            }
+
+            if (updates.length === 0) {
+              core.info('No baseline improvements to propose.');
+              return;
+            }
+
+            const branch = `automation/benchmark-baseline-${context.runNumber}`;
+            const path = 'benchmarks/baseline.json';
+            const content = Buffer.from(JSON.stringify(baseline, null, 2) + '\n').toString('base64');
+
+            const { data: ref } = await github.rest.git.getRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: 'heads/main',
+            });
+
+            try {
+              await github.rest.git.createRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: `refs/heads/${branch}`,
+                sha: ref.object.sha,
+              });
+            } catch (e) {
+              core.info(`Branch may already exist: ${e.message}`);
+            }
+
+            let existingSha;
+            try {
+              const { data: existing } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: branch,
+              });
+              existingSha = existing.sha;
+            } catch (_) {}
+
+            await github.rest.repos.createOrUpdateFileContents({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path,
+              message: 'chore(benchmarks): refresh benchmark baselines',
+              content,
+              branch,
+              sha: existingSha,
+            });
+
+            const body = [
+              'This PR was opened automatically after a green benchmark run on `main` detected improved CPU instruction counts.',
+              '',
+              '## Proposed baseline updates',
+              '',
+              ...updates.map(u => `- \`${u.label}\`: ${u.base.toLocaleString()} -> ${u.measured.toLocaleString()}`),
+              '',
+              `Source run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Review notes:',
+              '- Baselines only move when measurements improve by >=5% and remain within the configured tolerance.',
+              '- This PR requires human review; it is never auto-merged.',
+            ].join('\n');
+
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${context.repo.owner}:${branch}`,
+            });
+            if (prs.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prs[0].number,
+                body,
+              });
+              core.info(`Updated existing PR #${prs[0].number}`);
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: 'chore(benchmarks): refresh benchmark baselines',
+              head: branch,
+              base: 'main',
+              body,
+            });
+            core.info(`Opened PR #${pr.number}`);

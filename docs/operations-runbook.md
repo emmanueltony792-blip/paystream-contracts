@@ -35,7 +35,7 @@ Before dispatching, confirm:
 
 - [ ] The `mainnet-dry-run` job passed on the target tag
 - [ ] `MAINNET_RPC_URL`, `MAINNET_NETWORK_PASSPHRASE`, and the deployer identity secrets are set
-- [ ] The WASM hash matches the audited build
+- [ ] The WASM hash matches the audited build and the pinned value in `deploy/expected-hashes.txt` (see [WASM hash pinning](#wasm-hash-pinning))
 
 Then deploy and verify:
 
@@ -45,6 +45,45 @@ export STREAM_ID=<STREAM_CONTRACT_ID>
 
 stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK" -- version
 ```
+
+## 0.3 WASM hash pinning
+
+Testnet (and any scripted) deploys must never ship an unverified build artefact. `scripts/deploy-testnet.sh` computes the SHA256 of each built WASM before deploying and compares it against the pinned hashes in `deploy/expected-hashes.txt`. If any hash is missing or does not match, the script aborts with a clear error and nothing is deployed.
+
+### 0.3.1 Compute the hashes
+
+Build the contracts, then hash the release artefacts:
+
+```bash
+cargo build --release --target wasm32v1-none
+
+sha256sum \
+  target/wasm32v1-none/release/paystream_stream.wasm \
+  target/wasm32v1-none/release/paystream_factory.wasm
+```
+
+### 0.3.2 Update `deploy/expected-hashes.txt`
+
+`deploy/expected-hashes.txt` is the source of truth for the hashes the deploy script will accept. It is updated **as part of every release**, before the tag is pushed:
+
+1. Build from a clean checkout of the release commit.
+2. Run the `sha256sum` command above.
+3. Replace the corresponding lines in `deploy/expected-hashes.txt` (one `<sha256>  <wasm-file>` entry per contract).
+4. Commit the updated file and include it in the release PR.
+5. Re-run `scripts/deploy-testnet.sh` in dry-run mode to confirm the check passes.
+
+> Never edit `deploy/expected-hashes.txt` to match an artefact you did not build yourself. If the hash does not match, treat it as a potential supply-chain incident and investigate the build environment.
+
+### 0.3.3 How the deploy script verifies
+
+`scripts/deploy-testnet.sh` performs the following before any `stellar contract deploy` / `upload` call:
+
+1. Locates the built WASM artefacts in `target/wasm32v1-none/release/`.
+2. Computes the SHA256 of each artefact.
+3. Looks up the expected hash in `deploy/expected-hashes.txt`.
+4. Aborts with a non-zero exit code and an error naming the mismatched file if the hash is missing or differs.
+
+If you need to deploy a new build, update `deploy/expected-hashes.txt` first (section 0.3.2) — do not bypass the check.
 
 ## 1. Check admin nonce
 
@@ -147,6 +186,54 @@ stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK"
   -- expire_streams --admin "$ADMIN_ADDRESS" --nonce "$NONCE" --stream_ids '[<IDS>]'
 ```
 
+## 3c. Keeper: index consistency check (`check_index_consistency`)
+
+After bugs that mutate the `EmployerStreams` / `EmployeeStreams` indexes without updating `StreamCount` (or vice versa), the indexes can drift from the stream count. The read-only `check_index_consistency` query compares the length of each index against `stream_count` and reports any drift. It takes no nonce and requires no auth, so keepers can run it on a schedule.
+
+```bash
+stellar contract invoke --id "$STREAM_ID" --source "$KEEPER" --network "$NETWORK" \
+  -- check_index_consistency
+```
+
+The result is a tuple of `(consistent: bool, stream_count: u32, employer_index_len: u32, employee_index_len: u32)`:
+
+- `consistent == true` — both index lengths equal `stream_count`; nothing to do.
+- `consistent == false` — at least one index length differs from `stream_count`. Compare the reported lengths to determine which index drifted:
+  - `employer_index_len != stream_count` — the employer index is out of sync.
+  - `employee_index_len != stream_count` — the employee index is out of sync.
+
+### 3c.1 Scheduling as a periodic keeper check
+
+Run the query on a fixed interval (e.g. every 5 minutes) alongside the other keeper loops, and alert when `consistent` is `false`:
+
+```bash
+# Example cron entry (every 5 minutes)
+*/5 * * * * /path/to/keeper/check_index_consistency.sh >> /var/log/keeper-consistency.log 2>&1
+```
+
+A minimal check script that exits non-zero on drift (so cron/monitoring can alert):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+result=$(stellar contract invoke --id "$STREAM_ID" --source "$KEEPER" --network "$NETWORK" \
+  -- check_index_consistency)
+echo "$(date -u +%FT%TZ) $result"
+# result is printed as e.g. [true, 42, 42, 42]; fail if the first element is not true
+case "$result" in
+  \[true,*) exit 0 ;;
+  *) echo "INDEX DRIFT DETECTED: $result" >&2; exit 1 ;;
+esac
+```
+
+### 3c.2 Responding to drift
+
+Drift is a state-consistency incident, not something a keeper can repair by calling a mutating function. When the check reports `consistent == false`:
+
+1. Record the reported `stream_count`, `employer_index_len`, and `employee_index_len` from the log.
+2. Pause the contract (section 2) to stop further state changes while investigating.
+3. Escalate to the contract admin with the drift report; recovery requires an upgrade or migration (section 5).
+
 ## 4. Admin transfer
 =======
 
@@ -174,6 +261,39 @@ After acceptance, update `ADMIN` / `ADMIN_ADDRESS` to the new identity.
 
 Upgrades use a 48-hour timelock (`TIMELOCK_DELAY = 172800` seconds). See the [upgrade guide](upgrade-guide.md) for building and verifying the WASM.
 
+### 5.1 Upgrade CI workflow (propose / verify / execute)
+
+The `upgrade-contract.yml` workflow automates the build-and-hash step and gates the on-chain calls behind manual `workflow_dispatch` inputs. It never executes an upgrade automatically.
+
+1. **Build & hash** (automatic on dispatch): builds the release WASM (`cargo build --release --target wasm32v1-none`), computes its SHA-256, and uploads the WASM plus `wasm-hash.txt` as workflow artifacts.
+2. **Propose** (`action=propose`): uploads the WASM and calls `propose_upgrade`, recording the WASM hash, contract ID, network, and timestamp in the upgrade audit log artifact.
+3. **Verify** (`action=verify`): reads the pending upgrade on-chain and checks the recorded hash matches the audited build.
+4. **Execute** (`action=execute`): refuses to run until the 48-hour timelock has elapsed since the recorded proposal timestamp, then re-reads the nonce and calls `execute_upgrade`.
+
+```bash
+# Propose (starts the timelock and records the hash)
+gh workflow run upgrade-contract.yml \
+  -f action=propose -f network="$NETWORK" -f contract_id="$STREAM_ID"
+
+# Verify the pending upgrade matches the audited hash
+gh workflow run upgrade-contract.yml \
+  -f action=verify -f network="$NETWORK" -f contract_id="$STREAM_ID"
+
+# Execute once the timelock has elapsed
+gh workflow run upgrade-contract.yml \
+  -f action=execute -f network="$NETWORK" -f contract_id="$STREAM_ID"
+```
+
+Each run appends an entry to the `upgrade-audit-log` artifact (JSON lines: `timestamp`, `network`, `contract_id`, `wasm_hash`, `action`, `actor`). Download it for the audit trail:
+
+```bash
+gh run download <RUN_ID> -n upgrade-audit-log
+```
+
+### 5.2 Manual upgrade procedure
+
+Use this if the workflow is unavailable:
+
 ```bash
 # Upload the new WASM and capture its hash
 export WASM_HASH=$(stellar contract upload --source "$ADMIN" --network "$NETWORK" \
@@ -195,6 +315,52 @@ stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK"
 # Confirm
 stellar contract invoke --id "$STREAM_ID" --source "$ADMIN" --network "$NETWORK" -- version
 ```
+
+Record the hash used in the audit log (append a JSON line to `upgrade-audit-log.jsonl`) so manual and CI upgrades share one trail.
+
+## 5b. Release SBOM (CycloneDX)
+
+Every release produces a CycloneDX SBOM generated from `Cargo.lock`, so consumers can audit the dependency tree of the shipped WASM.
+
+### 5b.1 Where to find it
+
+- **Release assets**: the GitHub release for the tag includes `sbom.cdx.json` (CycloneDX JSON) alongside the WASM and its hash.
+- **Workflow artifacts**: the `release` workflow uploads the same file as the `sbom` artifact, downloadable with:
+
+  ```bash
+  gh run download <RUN_ID> -n sbom
+  ```
+
+### 5b.2 Verifying and consuming the SBOM
+
+```bash
+# Confirm it is valid CycloneDX JSON and list components
+jq '.bomFormat, .specVersion, (.components | length)' sbom.cdx.json
+
+# List every dependency with its version
+jq -r '.components[] | "\(.name)@\(.version)"' sbom.cdx.json
+
+# Check whether a specific crate/version is present (e.g. after a CVE advisory)
+jq -e '.components[] | select(.name == "some-crate" and .version == "1.2.3")' sbom.cdx.json
+```
+
+Feed `sbom.cdx.json` into any CycloneDX-compatible scanner (for example `grype sbom:sbom.cdx.json` or `trivy sbom sbom.cdx.json`) to check for known vulnerabilities.
+
+### 5b.3 Regenerating locally
+
+Either tool produces an equivalent SBOM from `Cargo.lock`:
+
+```bash
+# Option A — cargo-cyclonedx
+cargo install cargo-cyclonedx --locked
+cargo cyclonedx --format json --all
+# writes <crate>.cdx.json next to each Cargo.toml
+
+# Option B — syft
+syft dir:. -o cyclonedx-json=sbom.cdx.json
+```
+
+Compare the local output against the released `sbom.cdx.json` to confirm the release was built from the expected dependency set.
 
 ## 6. Indexer event ingestion (idempotency & replay protection)
 
@@ -273,6 +439,80 @@ The indexer test suite covers:
 - **Reprocess same ledger** — ingesting a ledger twice inserts each event once.
 - **Restart mid-stream** — a fresh process resumes from the persisted high-water-mark with no loss.
 - **Out-of-order delivery** — events delivered out of order are stored once and the high-water-mark advances monotonically.
+
+## 7. Branch protection audit and remediation
+
+The `branch-protection-audit` CI job runs `scripts/audit-branch-protection.sh` on every pull request and push to `main`. It is a **read-only** check: it never mutates repository settings. It fails the workflow when `main` protection drifts from the policy (missing required status checks, missing review requirements, or protection disabled).
+
+### 7.1 Run the audit locally
+
+```bash
+# Requires an authenticated gh CLI with repo read access
+export REPO=owner/repo
+export BRANCH=main
+
+bash scripts/audit-branch-protection.sh
+```
+
+The script prints a drift report and exits non-zero if any policy rule is violated.
+
+### 7.2 Interpreting the drift report
+
+Each line of the report is one policy assertion:
+
+| Output | Meaning | Action |
+|---|---|---|
+| `OK required check: <name>` | The check is required on `main` | None |
+| `DRIFT missing required check: <name>` | The check is not in the required list | Add it (see 7.3) |
+| `DRIFT branch not protected` | No protection rule exists for `main` | Apply the full policy (see 7.3) |
+| `DRIFT required reviews < n` | Fewer approving reviews required than policy | Raise the review count |
+| `DRIFT force pushes allowed` | Force pushes are permitted on `main` | Disable force pushes |
+| `DRIFT deletions allowed` | Branch deletion is permitted | Disable deletions |
+
+A non-zero exit code always means at least one `DRIFT` line was reported.
+
+### 7.3 Remediation
+
+Re-apply the canonical policy with the setup script (idempotent — safe to re-run):
+
+```bash
+bash scripts/setup-branch-protection.sh
+```
+
+If only the `main` branch needs to be re-protected (for example after the branch was recreated), use:
+
+```bash
+bash scripts/protect-main.sh
+```
+
+After remediation, re-run the audit locally to confirm the report is clean, then re-run the `branch-protection-audit` job (or push an empty commit / re-trigger the workflow) so the check goes green. Do **not** hand-edit protection rules in the GitHub UI — the scripts are the source of truth and the audit compares against them.
+
+## 8. Container image scanning (Trivy)
+
+The `trivy-image-scan` workflow builds the Docker **runtime stage** image and scans it with [Trivy](https://github.com/aquasecurity/trivy). It runs on every pull request, on push to `main`, and on a weekly schedule (Mondays 03:00 UTC) to catch newly disclosed CVEs in unchanged images.
+
+### 8.1 What the scan enforces
+
+- The scan targets the final runtime stage only (not the builder stage).
+- The job **fails** on any `CRITICAL` or `HIGH` vulnerability with a fix available.
+- Results are uploaded as SARIF to the repository's **Security → Code scanning** tab.
+
+### 8.2 Reviewing findings
+
+1. Open **Security → Code scanning alerts** and filter by tool `Trivy`.
+2. Each alert lists the package, installed version, fixed version, and CVE ID.
+3. Prefer fixing: bump the base image tag or the affected dependency and let the workflow re-run.
+
+### 8.3 Waiving a finding
+
+Waive only when no fix exists or the vulnerable path is not reachable at runtime. Add an entry to `.trivyignore` with the CVE ID, an expiry date, and a justification comment:
+
+```text
+# CVE-2024-00000 — no upstream fix yet; not reachable (no TLS server in runtime image). Expires 2025-01-31.
+CVE-2024-00000 exp:2025-01-31
+```
+
+Open a tracking issue for every waiver and remove the entry once a fixed image is available. Expired waivers are treated as failures by the scan.
 
 ## Common errors and recovery
 

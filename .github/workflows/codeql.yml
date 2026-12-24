@@ -8,8 +8,11 @@ on:
   schedule:
     - cron: '0 8 * * 1'
 
-jobs:
-  analyze:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:analyze:
     name: Analyze
     runs-on: ubuntu-latest
     permissions:

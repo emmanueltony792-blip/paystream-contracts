@@ -8,8 +8,11 @@ env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: 27.0.0
 
-jobs:
-  integration:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:integration:
     name: Soroban sandbox integration tests
     runs-on: ubuntu-latest
     steps:

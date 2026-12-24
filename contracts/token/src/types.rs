@@ -17,6 +17,17 @@ pub enum TokenDataKey {
     Version,
     /// TOK-33: optional admin-configured per-recipient cap for `mint_to_batch`.
     RecipientCap,
+    /// TOK-28: index of spenders that hold an allowance for an owner.
+    AllowanceSpenders(Address),
+}
+
+/// TOK-28: a single allowance entry returned by the enumeration query.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AllowanceEntry {
+    pub spender: Address,
+    pub amount: i128,
+    pub expiration_ledger: u32,
 }
 
 /// SEP-41 token metadata (TOK-32): name, symbol and decimals in one struct.
@@ -84,6 +95,8 @@ pub enum TokenError {
     InvalidAddress = 13,
     /// T014: operation is not supported.
     Unsupported = 14,
+    /// T015: requested max supply is below the current total supply.
+    MaxSupplyBelowSupply = 15,
 }
 </｜｜DSML｜｜ parameter>
 </｜｜DSML｜｜ invoke>

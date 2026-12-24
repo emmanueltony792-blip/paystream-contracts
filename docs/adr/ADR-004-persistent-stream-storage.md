@@ -15,7 +15,7 @@ The resulting rent savings are documented in [storage-layout.md](../storage-layo
 
 ## Alternatives considered
 - **Instance storage**: the whole instance is loaded and charged on *every* invocation. Storing streams there would make fees grow with the total number of streams and eventually hit entry size limits.
-- **Temporary storage**: deleted on expiry, which is unacceptable for funds. It is used only for archived streams after the 30-day wait, and for rate-limit counters.
+- **Temporary storage**: deleted on expiry, which is unacceptable for funds. It is used only for archived streams after the 30-day wait, and for rate-limit counters (see [ADR-008](ADR-008-archive-ttl-strategy.md) for the archival policy).
 
 ## Consequences
 - Per-stream cost is constant, and entries are independently archivable/restorable.

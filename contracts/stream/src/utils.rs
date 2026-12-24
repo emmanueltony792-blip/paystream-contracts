@@ -45,6 +45,51 @@
 
 use soroban_sdk::{Address, Bytes, Env};
 
+/// Assert the core accounting invariant `withdrawn <= deposit`.
+///
+/// This invariant must hold after every state-changing entrypoint
+/// (`withdraw`, `cancel`, `settle`, `top_up`, and split withdrawals). It is
+/// checked in both debug and release builds so accounting bugs surface loudly
+/// instead of silently corrupting stream state. The check is a single integer
+/// comparison, so it adds no measurable overhead in release builds.
+///
+/// # Parameters
+/// - `withdrawn` — total amount withdrawn from the stream so far
+/// - `deposit` — total amount deposited (topped up) into the stream so far
+///
+/// # Panics
+/// Panics with a descriptive message if `withdrawn > deposit`.
+pub fn assert_withdrawn_le_deposit(withdrawn: i128, deposit: i128) {
+    assert!(
+        withdrawn <= deposit,
+        "invariant violated: withdrawn ({}) exceeds deposit ({})",
+        withdrawn,
+        deposit
+    );
+}
+
+/// Compute a single beneficiary's share of `amount` given `bps` basis points.
+///
+/// The share is `amount * bps / 10_000`, rounded down. Callers distributing a
+/// split withdrawal must ensure the sum of all beneficiary shares never
+/// exceeds `amount` (the withdrawn delta); any rounding remainder stays with
+/// the stream and is not paid out.
+///
+/// # Parameters
+/// - `amount` — total amount being distributed
+/// - `bps` — beneficiary share in basis points (0..=10_000)
+///
+/// # Returns
+/// The beneficiary's payout, rounded down.
+///
+/// # Panics
+/// Panics if `bps > 10_000` or if `amount` is negative.
+pub fn split_share(amount: i128, bps: u32) -> i128 {
+    assert!(bps <= 10_000, "invalid split bps: {}", bps);
+    assert!(amount >= 0, "split amount must be non-negative: {}", amount);
+    amount * (bps as i128) / 10_000
+}
+
 /// Returns the canonical ledger-second bucket used as the second component of
 /// the `(stream_id, ledger_second_bucket)` claimable cache key.
 ///
@@ -128,7 +173,10 @@ impl StreamSchedule {
         if duration <= 0 {
             return self.total;
         }
-        self.total * elapsed / duration
+        self.total
+            .checked_mul(elapsed)
+            .expect(crate::ERR_OVERFLOW)
+            / duration
     }
 }
 
@@ -154,6 +202,34 @@ mod tests {
         // On-chain, this would resolve to the actual native XLM SAC address.
         let _client = soroban_sdk::token::Client::new(&env, &native_xlm);
         // If we got here, the address is valid and usable
+    }
+
+    #[test]
+    fn test_assert_withdrawn_le_deposit_allows_equal_and_less() {
+        assert_withdrawn_le_deposit(0, 0);
+        assert_withdrawn_le_deposit(50, 100);
+        assert_withdrawn_le_deposit(100, 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "invariant violated")]
+    fn test_assert_withdrawn_le_deposit_panics_when_exceeded() {
+        assert_withdrawn_le_deposit(101, 100);
+    }
+
+    #[test]
+    fn test_split_share_rounds_down_and_sums_within_amount() {
+        let amount = 1_000i128;
+        let shares = [split_share(amount, 3_333), split_share(amount, 3_333), split_share(amount, 3_334)];
+        let sum: i128 = shares.iter().sum();
+        assert!(sum <= amount);
+        assert!(amount - sum <= 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid split bps")]
+    fn test_split_share_rejects_bps_over_10000() {
+        split_share(1_000, 10_001);
     }
 
     #[test]

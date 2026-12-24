@@ -5,11 +5,20 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '30 5 * * 1' # Weekly (Mon 05:30 UTC) for deeper corpus growth
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fuzz:
     name: Proptest fuzz claimable
     runs-on: ubuntu-latest
+    env:
+      PROPTEST_CASES: ${{ github.event_name == 'pull_request' && '20000' || '1000000' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -26,19 +35,31 @@ jobs:
           key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-fuzz-
 
-      - name: Run proptest fuzz (1 000 000 iterations) — claimable
+      - name: Restore proptest corpus
+        uses: actions/cache@v6
+        with:
+          path: |
+            contracts/stream/fuzz/proptest-regressions
+            contracts/stream/fuzz/tmp
+            contracts/token/fuzz/proptest-regressions
+            contracts/token/fuzz/tmp
+          key: ${{ runner.os }}-proptest-corpus-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-proptest-corpus-
+
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — claimable
         run: cargo test --package paystream-stream-fuzz --bin fuzz_claimable
 
-      - name: Run proptest fuzz (1 000 000 iterations) — withdraw
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — withdraw
         run: cargo test --package paystream-stream-fuzz --bin fuzz_withdraw
 
-      - name: Run proptest fuzz (1 000 000 iterations) — create_stream
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — create_stream
         run: cargo test --package paystream-stream-fuzz --bin fuzz_create_stream
 
-      - name: Run proptest fuzz (1 000 000 iterations) — transfer_receipt + withdraw_all
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — transfer_receipt + withdraw_all
         run: cargo test --package paystream-stream-fuzz --bin fuzz_transfer_withdraw_all
 
-      - name: Run proptest fuzz (500 000 iterations) — admin nonce
+      - name: Run proptest fuzz (${{ env.PROPTEST_CASES }} iterations) — admin nonce
         run: cargo test --package paystream-stream-fuzz --bin fuzz_admin_nonce
 
       - name: Run proptest property — linear vest pause/resume accrual (SC-118)
@@ -47,13 +68,68 @@ jobs:
           PROPTEST_SEED: "0"
         run: cargo test --package paystream-stream-fuzz --bin prop_linear_vest_pause_resume
 
+      - name: Run proptest fuzz — split-stream beneficiary math (SC-117)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_split_stream
+
+      - name: Run proptest fuzz — withdraw re-entrancy / auto top-up guard (SC-104)
+        timeout-minutes: 10
+        env:
+          PROPTEST_SEED: "0"
+        run: cargo test --package paystream-stream-fuzz --bin fuzz_withdraw_reentrancy
+
+      - name: Upload proptest corpus
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proptest-corpus-stream
+          path: |
+            contracts/stream/fuzz/proptest-regressions
+            contracts/stream/fuzz/tmp
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Open issue on fuzz failure
+        if: failure() && github.event_name != 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `Fuzz failure: ${context.workflow} on ${context.ref_name}`;
+            const body = `A scheduled/manual fuzz run failed.\n\n- Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}\n- Commit: ${context.sha}\n- Event: ${context.eventName}\n\nPlease inspect the failing target, minimize the case, and commit any regression corpus under proptest-regressions.`;
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'fuzz-failure',
+              per_page: 100,
+            });
+            const existing = issues.find(i => i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['fuzz-failure', 'testing'],
+              });
+            }
+
   token-fuzz:
     name: Proptest fuzz token (TOK-19)
     runs-on: ubuntu-latest
     env:
       # Each target runs a fixed number of cases sized to finish in ~30 s on
       # ubuntu-latest; the step timeout catches a hang or runaway case.
-      PROPTEST_CASES: "64"
+      PROPTEST_CASES: ${{ github.event_name == 'pull_request' && '64' || '512' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -70,17 +146,70 @@ jobs:
           key: ${{ runner.os }}-cargo-token-fuzz-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-token-fuzz-
 
+      - name: Restore proptest corpus
+        uses: actions/cache@v6
+        with:
+          path: |
+            contracts/token/fuzz/proptest-regressions
+            contracts/token/fuzz/tmp
+          key: ${{ runner.os }}-proptest-token-corpus-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-proptest-token-corpus-
+
       - name: Build token fuzz targets
         run: cargo test --package paystream-token-fuzz --bins --no-run
 
-      - name: Fuzz transfer (30 s budget)
+      - name: Fuzz transfer (budgeted)
         timeout-minutes: 2
         run: cargo test --package paystream-token-fuzz --bin fuzz_transfer
 
-      - name: Fuzz approve / transfer_from / burn_from (30 s budget)
+      - name: Fuzz approve / transfer_from / burn_from (budgeted)
         timeout-minutes: 2
         run: cargo test --package paystream-token-fuzz --bin fuzz_allowance
 
-      - name: Fuzz mint / burn near i128::MAX (30 s budget)
+      - name: Fuzz mint / burn near i128::MAX (budgeted)
         timeout-minutes: 2
         run: cargo test --package paystream-token-fuzz --bin fuzz_mint_burn
+
+      - name: Upload proptest corpus
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proptest-corpus-token
+          path: |
+            contracts/token/fuzz/proptest-regressions
+            contracts/token/fuzz/tmp
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Open issue on fuzz failure
+        if: failure() && github.event_name != 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `Fuzz failure: ${context.workflow} (token) on ${context.ref_name}`;
+            const body = `A scheduled/manual token fuzz run failed.\n\n- Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}\n- Commit: ${context.sha}\n- Event: ${context.eventName}\n\nPlease inspect the failing target, minimize the case, and commit any regression corpus under proptest-regressions.`;
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'fuzz-failure',
+              per_page: 100,
+            });
+            const existing = issues.find(i => i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['fuzz-failure', 'testing'],
+              });
+            }

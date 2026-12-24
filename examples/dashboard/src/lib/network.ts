@@ -103,3 +103,24 @@ export const RPC_URL: string = configuredRpcUrl;
 
 /** Resolved stream contract ID for the active network. */
 export const STREAM_CONTRACT_ID: string = configuredStreamContractId;
+
+/** Human-readable message shown when the wallet network does not match the app network. */
+export const WALLET_NETWORK_MISMATCH_MESSAGE =
+  `Wallet network mismatch: your wallet is not connected to "${NETWORK}". ` +
+  `Switch your wallet to the configured network and try again.`;
+
+/**
+ * Compare a wallet's network passphrase against the configured network.
+ *
+ * Returns `true` when the passphrase is missing/empty or does not match
+ * `NETWORK_PASSPHRASE` (after trimming). Returns `false` when they match.
+ */
+export function isWalletNetworkMismatch(
+  walletPassphrase: string | undefined | null,
+): boolean {
+  const normalized = (walletPassphrase ?? '').trim();
+  if (!normalized) {
+    return true;
+  }
+  return normalized !== NETWORK_PASSPHRASE.trim();
+}

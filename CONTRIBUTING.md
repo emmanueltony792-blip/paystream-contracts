@@ -20,6 +20,7 @@ Thank you for contributing to PayStream — a Soroban smart contract system for 
 - [Claiming a Bounty](#claiming-a-bounty)
 - [Questions & Discussions](#questions--discussions)
 - [Pull Request Process](#pull-request-process)
+- [Required Status Checks & Merge Gate](#required-status-checks--merge-gate)
 - [Changelog](#changelog)
 - [SDK Bindings](#sdk-bindings)
   - [Regenerating bindings](#regenerating-bindings)
@@ -181,8 +182,9 @@ After cloning the repository and setting up your development environment, you ma
 ```
 
 The script applies protection rules to both `main` and `develop` branches, including:
-- Required status checks (CI build must pass)
+- Required status checks (the full gate list in [Required Status Checks & Merge Gate](#required-status-checks--merge-gate))
 - Pull request reviews (1 approving review required)
+- Merge queue enabled on `main`
 - No force pushes or deletions
 - Idempotent: can be run multiple times safely
 
@@ -334,6 +336,7 @@ chore: bump soroban-sdk to 22.0.0
 Looking for tasks to contribute to?
 
 - **Bounty Program**: PayStream hosts open bounties with defined criteria for merged PRs. See [docs/bounties.md](docs/bounties.md) for active bounty categories, rules, and claiming instructions.
+- **Bounty Workflow**: Follow the canonical claim-to-payout flow in [docs/bounty-workflow.md](docs/bounty-workflow.md).
 - **Good First Issues**: If you are new to the codebase, check out issues tagged with [`good-first-issue`](https://github.com/veracindarella/paystream-contracts/issues?q=is%3Aissue+is%3Aopen+label%3Agood-first-issue).
 - **Roadmap**: See [docs/roadmap.md](docs/roadmap.md) for upcoming milestones and the issues each one depends on.
 
@@ -442,7 +445,8 @@ When you open a PR, the description template will include this checklist. All it
 - [ ] Doc comments added or updated for changed public functions
 - [ ] README updated if public behaviour or the function table changed
 - [ ] No new `unwrap()` calls without a comment explaining why it is safe
-- [ ] `CHANGELOG.md` updated if the PR changes observable behavior (see [Changelog](#changelog))
+- [ ] PR title follows Conventional Commits so release-please can generate the changelog entry (see [Changelog](#changelog))
+- [ ] All required status checks are green (see [Required Status Checks & Merge Gate](#required-status-checks--merge-gate))
 
 ### PR size
 
@@ -452,19 +456,77 @@ Keep PRs focused. A PR that touches a single concern is easier to review and fas
 
 PRs are merged by a maintainer after at least one approving review and a passing CI run. Maintainers may squash commits to keep the history clean; if you want your individual commits preserved, say so in the PR description.
 
+Merging to `main` is gated by branch protection: every check listed in [Required Status Checks & Merge Gate](#required-status-checks--merge-gate) must be green, and the branch must be up to date with `main` (or merged through the merge queue).
+
+---
+
+## Required Status Checks & Merge Gate
+
+`main` is protected. A PR **cannot be merged** until all of the following required status checks pass. They are configured in branch protection and enforced by GitHub — a red or missing check blocks the merge button, and a maintainer cannot bypass it without an explicit admin override.
+
+| Required check | Workflow / source | What it verifies |
+|---|---|---|
+| **Build & Test (CI matrix)** | `.github/workflows/ci.yml` | `cargo build` and `cargo test` across the supported Rust toolchain matrix, including the `wasm32-unknown-unknown` target |
+| **Clippy** | `.github/workflows/ci.yml` | `cargo clippy --all-targets -- -D warnings` — no warnings allowed |
+| **Format** | `.github/workflows/ci.yml` | `cargo fmt --check` — no formatting diff |
+| **Cargo Audit** | `.github/workflows/audit.yml` | `cargo audit` — no known vulnerabilities in the dependency tree |
+| **Cargo Deny** | `.github/workflows/deny.yml` | `cargo deny check` — license, advisory, ban and source policy (`deny.toml`) |
+| **Interface Diff** | `.github/workflows/ci.yml` | `scripts/check-interface.sh --check` — committed SDK bindings match `contracts/stream/interface.json` |
+| **Coverage** | `.github/workflows/coverage.yml` + `codecov.yml` | `codecov/project` (≥90% line coverage) and `codecov/patch` (≥80% on changed lines), plus the per-flag `codecov/project/stream` and `codecov/project/token` checks |
+
+> **Note:** the exact check names shown in the GitHub UI are the job names from the workflow files. If a workflow is renamed, update the required-check list in branch protection in the same PR (see [Branch protection audit & remediation](#branch-protection-audit--remediation)).
+
+### Branch protection enforces the gate
+
+Branch protection on `main` is configured to:
+
+- Require **all** of the checks in the table above to pass before merging (strict mode: the branch must be up to date with `main`).
+- Require at least **1 approving review** and dismiss stale approvals when new commits are pushed.
+- Require conversation resolution before merging.
+- Disallow force pushes and branch deletion.
+- Require linear history (squash or rebase merges only).
+
+Because the checks are *required*, a PR with a failing, pending, or skipped check stays blocked. Do not ask a maintainer to merge around a red check — fix the failure instead.
+
+### Merge queue
+
+`main` uses GitHub's **merge queue** so that PRs are tested against the latest `main` before landing:
+
+- When a PR is approved and all required checks are green, add it to the queue (maintainers, or auto-merge if enabled).
+- The queue creates a temporary `gh-readonly-queue/main/...` branch that combines the queued PRs with current `main` and re-runs the required checks on that combined result.
+- If the combined run fails, the offending PR is removed from the queue and the rest continue; the author is notified and must rebase/fix.
+- On success, the PR is merged automatically with a squash commit.
+
+This prevents "semantic conflicts" where two individually green PRs break `main` once combined. Contributors do not need to do anything special — just keep the PR rebased on `main` and respond to queue failures promptly.
+
+### Branch protection audit & remediation
+
+The protection rules are applied by a script so they can be audited and reproduced:
+
+```bash
+# Requires: gh CLI authenticated with repo admin rights
+./scripts/setup-branch-protection.sh [OWNER/REPO]
+```
+
+- The script is **idempotent** — run it any time to re-apply or audit the current rules; it prints the resulting protection configuration.
+- Run it after adding, renaming, or removing a workflow job so the required-check list stays in sync with CI.
+- If a required check is stuck as "Expected — Waiting for status to be reported", the usual cause is a renamed job or a workflow that no longer runs on `pull_request`; re-run the script and confirm the job name matches.
+- Maintainers should audit the protection settings whenever a workflow file changes; contributors can flag a mismatch in the PR description.
+
 ---
 
 ## Changelog
 
-[CHANGELOG.md](CHANGELOG.md) follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+[CHANGELOG.md](CHANGELOG.md) follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and is **generated automatically** by [release-please](https://github.com/googleapis/release-please) from conventional commit PR titles.
 
 ### Who and when
 
-- **Every PR that changes observable behavior must include a CHANGELOG entry** — new or changed public functions, events, error codes, storage layout, fees, or CLI/deployment steps.
-- The PR author adds the entry in the same PR. Reviewers should request changes if it is missing.
-- Internal-only changes (refactors with no behavior change, tests, CI, typo fixes) do not need an entry.
+- **You do not normally edit `CHANGELOG.md` by hand.** release-please opens (and keeps updating) a release PR that accumulates entries from merged PR titles, bumps versions, and updates `CHANGELOG.md` when a release is cut.
+- Entries are derived from your **PR title**, so the title must follow [Conventional Commits](#commit-conventions) (e.g. `feat(stream): add top-up function`). `feat` → Added, `fix` → Fixed, `perf`/`refactor` → Changed, and `BREAKING CHANGE:` in the PR body → a breaking-change note.
+- Internal-only changes (tests, CI, docs, typo fixes) are filtered out of the changelog automatically by the release-please configuration.
+- **Manual entries are only for exceptional cases** — for example, a security fix that must not be described publicly before disclosure, or a change whose user-facing impact cannot be expressed by the PR title. In that case add the entry under `## [Unreleased]` in the matching section and note why in the PR description.
 
-### Format
+### Format (for manual entries only)
 
 Add entries under `## [Unreleased]`, in the matching section (create it if absent):
 
@@ -486,7 +548,7 @@ Prefix each entry with the issue ID when there is one:
 
 ### Releases
 
-When cutting a release, a maintainer renames `[Unreleased]` to `[x.y.z] - YYYY-MM-DD` (following Semantic Versioning), adds a fresh empty `[Unreleased]` section above it, and tags the release commit.
+Releases are cut by merging the release-please PR. release-please bumps the version (Semantic Versioning), updates `CHANGELOG.md`, and creates the matching `vX.Y.Z` tag and GitHub release. Maintainers do not rename `[Unreleased]` or tag releases by hand.
 
 ---
 
@@ -796,10 +858,8 @@ Releases follow a formal checklist to ensure all requirements are met before dep
    - Audit status (if applicable)
    - Testnet deployment verification
 4. Complete all release steps:
-   - Update CHANGELOG.md
-   - Version bump in Cargo.toml (if applicable)
-   - Create and push git tag
-   - Create GitHub release with notes
+   - Merge the release-please PR (it updates `CHANGELOG.md`, bumps the version, and creates the `vX.Y.Z` tag and GitHub release)
+   - Verify the generated changelog and version bump
    - Deploy to mainnet (if applicable)
 
 ### Release Checklist Items

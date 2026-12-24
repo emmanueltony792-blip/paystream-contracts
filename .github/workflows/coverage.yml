@@ -6,13 +6,20 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: coverage-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # Project-wide line coverage floor. Keep in sync with codecov.yml.
   COVERAGE_FLOOR: 80
 
-jobs:
-  coverage:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:coverage:
     name: Code coverage (llvm-cov)
     runs-on: ubuntu-latest
     steps:

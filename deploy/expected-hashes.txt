@@ -1,0 +1,18 @@
+# Pinned SHA256 hashes for testnet WASM artifacts
+#
+# This file is verified by scripts/deploy-testnet.sh before any WASM is
+# deployed to testnet. If a built artifact's SHA256 does not match the
+# hash pinned here, the deployment aborts.
+#
+# This file MUST be updated as part of the release process:
+#   1. Build the release WASM artifacts (see docs/operations-runbook.md).
+#   2. Compute the SHA256 of each artifact, e.g.:
+#        sha256sum target/wasm32-unknown-unknown/release/paystream_token.wasm
+#        sha256sum target/wasm32-unknown-unknown/release/paystream_stream.wasm
+#   3. Replace the corresponding hashes below.
+#   4. Commit the updated file alongside the release.
+#
+# Format: one "<artifact> <sha256>" entry per line.
+
+paystream_token.wasm 0000000000000000000000000000000000000000000000000000000000000000
+paystream_stream.wasm 0000000000000000000000000000000000000000000000000000000000000000

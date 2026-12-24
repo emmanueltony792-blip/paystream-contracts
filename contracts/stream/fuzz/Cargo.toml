@@ -50,9 +50,17 @@ name = "fuzz_transfer_withdraw_all"
 path = "src/fuzz_transfer_withdraw_all.rs"
 
 [[bin]]
+name = "fuzz_split_withdraw"
+path = "src/fuzz_split_withdraw.rs"
+
+[[bin]]
 name = "prop_claimable_invariant"
 path = "src/prop_claimable_invariant.rs"
 
 [[bin]]
 name = "prop_linear_vest_pause_resume"
 path = "src/prop_linear_vest_pause_resume.rs"
+
+[[bin]]
+name = "prop_split_basis_rounding"
+path = "src/prop_split_basis_rounding.rs"
